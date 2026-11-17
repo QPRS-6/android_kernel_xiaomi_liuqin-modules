@@ -43,7 +43,7 @@
 #include <uapi/linux/sched/types.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_of.h>
-#include <drm/drm_irq.h>
+#include <drm/drm_vblank.h>
 #include <drm/drm_ioctl.h>
 #include <drm/drm_vblank.h>
 #include <drm/drm_drv.h>
@@ -56,6 +56,8 @@
 #include "msm_mmu.h"
 #include "sde_wb.h"
 #include "sde_dbg.h"
+#include <drm/drm_crtc.h>
+#include <drm/drm_gem.h>
 
 /*
  * MSM driver version:

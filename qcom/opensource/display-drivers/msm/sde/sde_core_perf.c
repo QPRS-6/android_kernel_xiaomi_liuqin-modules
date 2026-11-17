@@ -24,6 +24,7 @@
 #include "sde_encoder.h"
 #include "sde_hw_catalog.h"
 #include "sde_core_perf.h"
+#include <drm/drm_crtc.h>
 
 #define SDE_PERF_MODE_STRING_SIZE	128
 #define SDE_PERF_THRESHOLD_HIGH_MIN     12800000

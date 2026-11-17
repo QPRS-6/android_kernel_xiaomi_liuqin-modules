@@ -1,3 +1,4 @@
+#include <linux/delay.h>
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
@@ -22,6 +23,16 @@
 #include "dsi_panel.h"
 
 #include "sde_dbg.h"
+#include <drm/drm_mipi_dsi.h>
+
+/* debugfs_create_bool() returns void in this kernel */
+static inline struct dentry *dsi_debugfs_create_bool(const char *name,
+		umode_t mode, struct dentry *parent, bool *value)
+{
+	debugfs_create_bool(name, mode, parent, value);
+	return NULL;
+}
+
 
 #define DSI_CTRL_DEFAULT_LABEL "MDSS DSI CTRL"
 
@@ -303,7 +314,7 @@ static int dsi_ctrl_debugfs_init(struct dsi_ctrl *dsi_ctrl,
 		goto error_remove_dir;
 	}
 
-	cmd_dma_logs = debugfs_create_bool("enable_cmd_dma_stats",
+	cmd_dma_logs = dsi_debugfs_create_bool("enable_cmd_dma_stats",
 				       0600,
 				       dir,
 				       &dsi_ctrl->enable_cmd_dma_stats);

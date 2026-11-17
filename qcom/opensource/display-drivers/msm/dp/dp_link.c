@@ -26,6 +26,7 @@
 #include "dp_link.h"
 #include "dp_panel.h"
 #include "dp_debug.h"
+#include <linux/delay.h>
 
 enum dynamic_range {
 	DP_DYNAMIC_RANGE_RGB_VESA = 0x00,

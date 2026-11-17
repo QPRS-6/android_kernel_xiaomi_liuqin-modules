@@ -4714,8 +4714,10 @@ static void sde_crtc_disable(struct drm_crtc *crtc)
 }
 
 static void sde_crtc_enable(struct drm_crtc *crtc,
-		struct drm_crtc_state *old_crtc_state)
+		struct drm_atomic_state *atomic_state)
 {
+	struct drm_crtc_state *old_crtc_state =
+		drm_atomic_get_old_crtc_state(atomic_state, crtc);
 	struct sde_crtc *sde_crtc;
 	struct drm_encoder *encoder;
 	struct msm_drm_private *priv;
@@ -5560,8 +5562,10 @@ void sde_crtc_state_setup_connectors(struct drm_crtc_state *state, struct drm_de
 }
 
 static int sde_crtc_atomic_check(struct drm_crtc *crtc,
-		struct drm_crtc_state *state)
+		struct drm_atomic_state *atomic_state)
 {
+	struct drm_crtc_state *state =
+		drm_atomic_get_new_crtc_state(atomic_state, crtc);
 	struct drm_device *dev;
 	struct sde_crtc *sde_crtc;
 	struct plane_state *pstates = NULL;

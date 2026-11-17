@@ -13,6 +13,13 @@
 
 #include "sde_hw_mdss.h"
 #include "sde_hw_catalog.h"
+
+/* of_fdt_get_ddrtype() is a downstream only helper, report "unknown" */
+static inline int of_fdt_get_ddrtype(void)
+{
+	return 0;
+}
+
 #include "sde_hw_catalog_format.h"
 #include "sde_kms.h"
 #include "sde_hw_uidle.h"
@@ -3576,7 +3583,7 @@ static int sde_cache_parse_dt(struct device_node *np,
 			sc_cfg[SDE_SYS_CACHE_DISP_LEFT].llcc_slice_size);
 		llcc_slice_putd(slice);
 
-		slice = llcc_slice_getd(LLCC_DISP_RGHT);
+		slice = llcc_slice_getd(LLCC_DISP_RGT);
 		if (IS_ERR_OR_NULL(slice)) {
 			SDE_ERROR("failed to get disp right system cache %ld\n",
 				PTR_ERR(slice));

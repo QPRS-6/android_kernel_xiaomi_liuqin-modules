@@ -27,6 +27,8 @@
 #include "msm_drv.h"
 #include "sde_kms.h"
 #include <drm/drm_crtc.h>
+#include <drm/drm_framebuffer.h>
+#include <drm/drm_edid.h>
 #include <drm/drm_probe_helper.h>
 #include "sde_hwio.h"
 #include "sde_hw_catalog.h"
@@ -45,6 +47,7 @@
 #include "sde_vm.h"
 #include "dsi_display.h"
 #include "dsi_drm.h"
+#include <linux/delay.h>
 
 #define SDE_DEBUG_ENC(e, fmt, ...) SDE_DEBUG("enc%d " fmt,\
 		(e) ? (e)->base.base.id : -1, ##__VA_ARGS__)

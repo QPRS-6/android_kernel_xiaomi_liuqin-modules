@@ -413,4 +413,11 @@ sde_io_util.o: \
   ../include/drm/drm_mode_config.h ../include/drm/drm_modeset_lock.h \
   ../include/linux/ww_mutex.h \
   /home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/display-drivers/msm/sde_dbg.h \
-  ../include/linux/debugfs.h ../include/soc/qcom/minidump.h
+  ../include/linux/debugfs.h ../include/soc/qcom/minidump.h \
+  ../include/linux/of_gpio.h ../include/linux/gpio/driver.h \
+  ../include/linux/irqchip/chained_irq.h \
+  ../include/linux/pinctrl/pinconf-generic.h \
+  ../include/linux/pinctrl/machine.h \
+  ../include/linux/pinctrl/pinctrl-state.h \
+  ../include/linux/pinctrl/pinctrl.h \
+  arch/arm64/include/generated/asm/msi.h ../include/asm-generic/msi.h

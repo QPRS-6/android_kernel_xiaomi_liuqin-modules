@@ -130,7 +130,7 @@ static void msm_smmu_detach(struct msm_mmu *mmu, const char * const *names,
 }
 
 static int msm_smmu_set_attribute(struct msm_mmu *mmu,
-		enum iommu_attr attr, void *data)
+		int attr, void *data)
 {
 	struct msm_smmu *smmu = to_msm_smmu(mmu);
 	struct msm_smmu_client *client = msm_smmu_to_client(smmu);

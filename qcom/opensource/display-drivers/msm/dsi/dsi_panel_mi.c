@@ -116,11 +116,11 @@ static void dsi_panel_mi_parse_esd(struct dsi_panel *panel)
 {
 	struct dsi_parser_utils *utils = &panel->utils;
 	struct dsi_panel_mi *mi = &panel->mi;
-	enum of_gpio_flags flags;
 	int gpio, rc;
+	u32 gpio_flags = 0;
 
-	gpio = of_get_named_gpio_flags(utils->data, "mi,esd-err-irq-gpio", 0,
-			&flags);
+	gpio = of_get_named_gpio((const struct device_node *)utils->data,
+			"mi,esd-err-irq-gpio", 0);
 	if (!gpio_is_valid(gpio))
 		return;
 
@@ -137,7 +137,10 @@ static void dsi_panel_mi_parse_esd(struct dsi_panel *panel)
 		return;
 
 	mi->esd_irq = rc;
-	mi->esd_irq_flags = flags;
+	/* of_get_named_gpio_flags() is gone, read the flag cell directly */
+	of_property_read_u32_index(utils->data, "mi,esd-err-irq-gpio", 2,
+				  &gpio_flags);
+	mi->esd_irq_flags = gpio_flags;
 	mi->esd_ignore_in_doze = utils->read_bool(utils->data,
 			"mi,panel-ignore-esd-in-aod");
 }

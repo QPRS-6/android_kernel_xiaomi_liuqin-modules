@@ -24,6 +24,7 @@
 #include "msm_kms.h"
 #include "sde_trace.h"
 #include <drm/drm_atomic_uapi.h>
+#include <drm/drm_bridge.h>
 
 #define MULTIPLE_CONN_DETECTED(x) (x > 1)
 
@@ -233,7 +234,7 @@ msm_disable_outputs(struct drm_device *dev, struct drm_atomic_state *old_state)
 		 * it away), so we won't call disable hooks twice.
 		 */
 		bridge = drm_bridge_chain_get_first_bridge(encoder);
-		drm_bridge_chain_disable(bridge);
+		drm_atomic_bridge_chain_disable(bridge, old_state);
 
 		/* Right function depends upon target state. */
 		if (connector->state->crtc && funcs->prepare)
@@ -243,7 +244,7 @@ msm_disable_outputs(struct drm_device *dev, struct drm_atomic_state *old_state)
 		else
 			funcs->dpms(encoder, DRM_MODE_DPMS_OFF);
 
-		drm_bridge_chain_post_disable(bridge);
+		drm_atomic_bridge_chain_post_disable(bridge, old_state);
 	}
 
 	for_each_old_crtc_in_state(old_state, crtc, old_crtc_state, i) {
@@ -424,7 +425,7 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
 					 crtc->base.id);
 
 			if (funcs->atomic_enable)
-				funcs->atomic_enable(crtc, old_crtc_state);
+				funcs->atomic_enable(crtc, old_state);
 			else
 				funcs->commit(crtc);
 		}
@@ -473,7 +474,7 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
 		 * it away), so we won't call enable hooks twice.
 		 */
 		bridge = drm_bridge_chain_get_first_bridge(encoder);
-		drm_bridge_chain_pre_enable(bridge);
+		drm_atomic_bridge_chain_pre_enable(bridge, old_state);
 		++bridge_enable_count;
 
 		if (funcs->enable)
@@ -518,9 +519,29 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
 				 encoder->base.id, encoder->name);
 
 		bridge = drm_bridge_chain_get_first_bridge(encoder);
-		drm_bridge_chain_enable(bridge);
+		drm_atomic_bridge_chain_enable(bridge, old_state);
 	}
 	SDE_ATRACE_END("msm_enable");
+}
+
+/*
+ * dma_resv_get_excl_rcu() and drm_atomic_set_fence_for_plane() were removed
+ * from mainline. Grab the newest implicit fence with the 6.6 API and store it
+ * on the plane state directly.
+ *
+ * FIXME: dma_resv_get_singleton() can sleep, so this is only valid because the
+ * callers run in process context.
+ */
+static void msm_plane_state_set_fence(struct drm_plane_state *state,
+		struct dma_resv *resv)
+{
+	struct dma_fence *fence = NULL;
+
+	if (!resv)
+		return;
+	if (dma_resv_get_singleton(resv, DMA_RESV_USAGE_READ, &fence))
+		return;
+	state->fence = fence;
 }
 
 int msm_atomic_prepare_fb(struct drm_plane *plane,
@@ -537,9 +558,8 @@ int msm_atomic_prepare_fb(struct drm_plane *plane,
 
 	obj = msm_framebuffer_bo(new_state->fb, 0);
 	msm_obj = to_msm_bo(obj);
-	fence = dma_resv_get_excl_rcu(msm_obj->resv);
-
-	drm_atomic_set_fence_for_plane(new_state, fence);
+	msm_plane_state_set_fence(new_state, msm_obj->resv);
+	fence = new_state->fence;
 
 	return msm_framebuffer_prepare(new_state->fb, kms->aspace);
 }
@@ -744,10 +764,8 @@ int msm_atomic_commit(struct drm_device *dev,
 			struct drm_gem_object *obj =
 				msm_framebuffer_bo(new_plane_state->fb, 0);
 			struct msm_gem_object *msm_obj = to_msm_bo(obj);
-			struct dma_fence *fence =
-				dma_resv_get_excl_rcu(msm_obj->resv);
-
-			drm_atomic_set_fence_for_plane(new_plane_state, fence);
+			msm_plane_state_set_fence(new_plane_state,
+				msm_obj->resv);
 		}
 		c->plane_mask |= (1 << drm_plane_index(plane));
 	}

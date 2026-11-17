@@ -10,6 +10,7 @@
 #include "dp_catalog.h"
 #include "dp_debug.h"
 #include "dp_pll.h"
+#include <linux/of_gpio.h>
 
 #define DP_CLIENT_NAME_SIZE	20
 #define XO_CLK_KHZ	19200

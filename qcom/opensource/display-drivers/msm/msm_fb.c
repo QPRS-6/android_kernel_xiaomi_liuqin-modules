@@ -25,6 +25,8 @@
 #include "msm_drv.h"
 #include "msm_kms.h"
 #include "msm_gem.h"
+#include <drm/drm_framebuffer.h>
+#include <drm/drm_gem.h>
 
 struct msm_framebuffer {
 	struct drm_framebuffer base;

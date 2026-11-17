@@ -5,6 +5,7 @@
  */
 
 
+#include <drm/drm_edid.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic.h>
 
@@ -15,6 +16,7 @@
 #include "sde_dbg.h"
 #include "msm_drv.h"
 #include "sde_encoder.h"
+#include <drm/drm_connector.h>
 
 #define to_dsi_bridge(x)     container_of((x), struct dsi_bridge, base)
 #define to_dsi_state(x)      container_of((x), struct dsi_connector_state, base)

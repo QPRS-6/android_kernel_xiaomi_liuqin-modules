@@ -18,6 +18,7 @@
 #include "sde_dbg.h"
 #include "sde_dsc_helper.h"
 #include "sde_vdc_helper.h"
+#include <linux/pinctrl/consumer.h>
 
 /**
  * topology is currently defined by a set of following 3 values:
@@ -754,7 +755,8 @@ static int dsi_panel_pwm_register(struct dsi_panel *panel)
 	int rc = 0;
 	struct dsi_backlight_config *bl = &panel->bl_config;
 
-	bl->pwm_bl = devm_of_pwm_get(panel->parent, panel->panel_of_node, NULL);
+	bl->pwm_bl = devm_fwnode_pwm_get(panel->parent,
+			of_fwnode_handle(panel->panel_of_node), NULL);
 	if (IS_ERR_OR_NULL(bl->pwm_bl)) {
 		rc = PTR_ERR(bl->pwm_bl);
 		DSI_ERR("[%s] failed to request pwm, rc=%d\n", panel->name,
@@ -850,7 +852,8 @@ static void dsi_panel_pwm_unregister(struct dsi_panel *panel)
 {
 	struct dsi_backlight_config *bl = &panel->bl_config;
 
-	devm_pwm_put(panel->parent, bl->pwm_bl);
+	/* the pwm is devm managed, devm_pwm_put() was removed */
+	(void)bl;
 }
 
 static int dsi_panel_bl_unregister(struct dsi_panel *panel)

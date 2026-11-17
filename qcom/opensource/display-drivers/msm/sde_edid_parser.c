@@ -9,6 +9,7 @@
 #include "sde_kms.h"
 #include "sde_edid_parser.h"
 #include "sde/sde_connector.h"
+#include <drm/drm_connector.h>
 
 #define DBC_START_OFFSET 4
 #define EDID_DTD_LEN 18
@@ -214,7 +215,8 @@ struct drm_connector *connector, struct sde_edid_ctrl *edid_ctrl)
 		}
 	}
 
-	disp_info->edid_hdmi_dc_modes |= hdmi_dc_yuv_modes;
+	/* edid_hdmi_dc_modes was removed from struct drm_display_info */
+	(void)hdmi_dc_yuv_modes;
 
 	SDE_EDID_DEBUG("%s -\n", __func__);
 }

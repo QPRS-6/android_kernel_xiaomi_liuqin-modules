@@ -21,6 +21,7 @@
 #include "sde_vm.h"
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_probe_helper.h>
+#include <drm/drm_connector.h>
 
 #define BL_NODE_NAME_SIZE 32
 #define SDE_CLONE_CDEV_MAX_STATE 200

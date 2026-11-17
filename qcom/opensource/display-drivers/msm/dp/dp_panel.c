@@ -11,6 +11,7 @@
 #include <drm/display/drm_dsc.h>
 #include "sde_dsc_helper.h"
 #include <drm/drm_edid.h>
+#include <linux/delay.h>
 
 #define DP_KHZ_TO_HZ 1000
 #define DP_PANEL_DEFAULT_BPP 24

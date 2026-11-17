@@ -21,6 +21,8 @@
 
 #include <linux/debugfs.h>
 #include <linux/dma-buf.h>
+#include <drm/drm_blend.h>
+#include <drm/drm_framebuffer.h>
 #include <drm/sde_drm.h>
 #include <drm/msm_drm_pp.h>
 
@@ -2757,8 +2759,10 @@ modeset_update:
 }
 
 static int sde_plane_atomic_check(struct drm_plane *plane,
-		struct drm_plane_state *state)
+		struct drm_atomic_state *atomic_state)
 {
+	struct drm_plane_state *state =
+		drm_atomic_get_new_plane_state(atomic_state, plane);
 	int ret = 0;
 	struct sde_plane *psde;
 	struct sde_plane_state *pstate;
@@ -4838,11 +4842,18 @@ static const struct drm_plane_funcs sde_plane_funcs = {
 		.early_unregister = sde_plane_early_unregister,
 };
 
+static void sde_plane_atomic_update_atomic(struct drm_plane *plane,
+		struct drm_atomic_state *atomic_state)
+{
+	sde_plane_atomic_update(plane,
+		drm_atomic_get_old_plane_state(atomic_state, plane));
+}
+
 static const struct drm_plane_helper_funcs sde_plane_helper_funcs = {
 		.prepare_fb = sde_plane_prepare_fb,
 		.cleanup_fb = sde_plane_cleanup_fb,
 		.atomic_check = sde_plane_atomic_check,
-		.atomic_update = sde_plane_atomic_update,
+		.atomic_update = sde_plane_atomic_update_atomic,
 };
 
 enum sde_sspp sde_plane_pipe(struct drm_plane *plane)

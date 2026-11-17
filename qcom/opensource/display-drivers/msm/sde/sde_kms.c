@@ -56,7 +56,7 @@
 #include "sde_connector.h"
 #include "sde_vm.h"
 
-#include <linux/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/qcom-iommu-util.h>
 #include "soc/qcom/secure_buffer.h"
 #include <linux/qtee_shmbridge.h>
@@ -66,6 +66,7 @@
 
 #define CREATE_TRACE_POINTS
 #include "sde_trace.h"
+#include <linux/delay.h>
 
 /* defines for secure channel call */
 #define MEM_PROTECT_SD_CTRL_SWITCH 0x18
@@ -769,11 +770,8 @@ static int _sde_kms_release_shared_buffer(unsigned int mem_addr,
 	pfn_start = mem_addr >> PAGE_SHIFT;
 	pfn_end = (mem_addr + splash_buffer_size) >> PAGE_SHIFT;
 
-	ret = memblock_free(mem_addr, splash_buffer_size);
-	if (ret) {
-		SDE_ERROR("continuous splash memory free failed:%d\n", ret);
-		return ret;
-	}
+	/* memblock_free() returns void since 6.1 */
+	memblock_free((void *)mem_addr, splash_buffer_size);
 	for (pfn_idx = pfn_start; pfn_idx < pfn_end; pfn_idx++)
 		free_reserved_page(pfn_to_page(pfn_idx));
 
@@ -4367,13 +4365,8 @@ static int _sde_kms_mmu_init(struct sde_kms *sde_kms)
 		 * disable early-map which would have been enabled during
 		 * bootup by smmu through the device-tree hint for cont-spash
 		 */
-		ret = mmu->funcs->set_attribute(mmu, DOMAIN_ATTR_EARLY_MAP,
-				 &early_map);
-		if (ret) {
-			SDE_ERROR("failed to set_att ret:%d, early_map:%d\n",
-					ret, early_map);
-			goto early_map_fail;
-		}
+		/* DOMAIN_ATTR_EARLY_MAP is downstream only, nothing to undo */
+		(void)early_map;
 	}
 
 	sde_kms->base.aspace = sde_kms->aspace[0];
@@ -5173,7 +5166,7 @@ static int sde_kms_hw_init(struct msm_kms *kms)
 	/*
 	 * Support format modifiers for compression etc.
 	 */
-	dev->mode_config.allow_fb_modifiers = true;
+	dev->mode_config.fb_modifiers_not_supported = false;
 
 	/*
 	 * Handle (re)initializations during power enable

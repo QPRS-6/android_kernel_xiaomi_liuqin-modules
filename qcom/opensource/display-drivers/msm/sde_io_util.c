@@ -13,6 +13,7 @@
 #include <linux/sde_io_util.h>
 #include <linux/sde_vm_event.h>
 #include "sde_dbg.h"
+#include <linux/of_gpio.h>
 
 #define MAX_I2C_CMDS  16
 void dss_reg_w(struct dss_io_data *io, u32 offset, u32 value, u32 debug)
