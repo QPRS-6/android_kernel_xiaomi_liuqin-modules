@@ -12,6 +12,8 @@
 /home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/display-drivers/msm/dp/dp_panel.o
 /home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/display-drivers/msm/dp/dp_link.o
 /home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/display-drivers/msm/dp/dp_ctrl.o
+/home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/display-drivers/msm/msm_vendor_stubs.o
+/home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/display-drivers/msm/msm_vendor_stubs_gen.o
 /home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/display-drivers/msm/dp/dp_audio.o
 /home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/display-drivers/msm/dp/dp_debug.o
 /home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/display-drivers/msm/dp/dp_hpd.o

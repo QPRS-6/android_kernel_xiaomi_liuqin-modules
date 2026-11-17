@@ -1,4 +1,4 @@
-/home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/display-drivers/msm/msm_drv.o: \
+msm_drv.o: \
   /home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/display-drivers/msm/msm_drv.c \
   ../include/linux/compiler-version.h ../include/linux/kconfig.h \
   include/generated/autoconf.h ../include/linux/compiler_types.h \
@@ -441,20 +441,20 @@
   ../include/asm-generic/fb.h ../include/drm/drm_client.h \
   ../include/linux/iosys-map.h ../include/uapi/drm/msm_drm.h \
   /home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/display-drivers/include/uapi/display/drm/sde_drm.h \
-  ../include/drm/drm_gem.h ../include/linux/dma-buf.h \
-  ../include/linux/file.h ../include/linux/dma-mapping.h \
-  ../include/linux/mem_encrypt.h ../arch/arm64/include/asm/mem_encrypt.h \
-  ../include/linux/dma-fence.h ../include/linux/dma-resv.h \
-  ../include/drm/drm_vma_manager.h ../include/drm/drm_mm.h \
-  ../include/drm/drm_print.h ../include/linux/debugfs.h \
-  ../include/drm/display/drm_dsc.h ../include/drm/display/drm_dp.h \
+  ../include/drm/drm_gem.h ../include/linux/dma-resv.h \
+  ../include/linux/dma-fence.h ../include/drm/drm_vma_manager.h \
+  ../include/drm/drm_mm.h ../include/drm/drm_print.h \
+  ../include/linux/debugfs.h ../include/drm/display/drm_dsc.h \
+  ../include/drm/display/drm_dp.h \
   /home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/display-drivers/msm/sde_power_handle.h \
   ../include/linux/interconnect.h \
   /home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/display-drivers/msm/msm_gem.h \
   /home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/display-drivers/msm/msm_kms.h \
   /home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/display-drivers/msm/msm_mmu.h \
-  ../include/linux/qcom-iommu-util.h ../include/linux/iova.h \
-  ../include/soc/qcom/secure_buffer.h ../include/linux/dma-map-ops.h \
+  ../include/linux/qcom-iommu-util.h ../include/linux/dma-mapping.h \
+  ../include/linux/mem_encrypt.h ../arch/arm64/include/asm/mem_encrypt.h \
+  ../include/linux/iova.h ../include/soc/qcom/secure_buffer.h \
+  ../include/linux/dma-map-ops.h \
   arch/arm64/include/generated/asm/dma-mapping.h \
   ../include/asm-generic/dma-mapping.h \
   /home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/display-drivers/msm/sde/sde_wb.h \

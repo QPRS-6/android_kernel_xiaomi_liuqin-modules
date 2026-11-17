@@ -59,6 +59,12 @@
 #include <drm/drm_crtc.h>
 #include <drm/drm_gem.h>
 
+/* msm_drv_uninit() runs before these are defined below */
+static irqreturn_t msm_irq(int irq, void *arg);
+static void msm_irq_preinstall(struct drm_device *dev);
+static int msm_irq_postinstall(struct drm_device *dev);
+static void msm_irq_uninstall(struct drm_device *dev);
+
 /*
  * MSM driver version:
  * - 1.0.0 - initial interface
@@ -432,7 +438,11 @@ static int msm_drm_uninit(struct device *dev)
 		msm_fbdev_free(ddev);
 #endif
 	drm_atomic_helper_shutdown(ddev);
-	drm_irq_uninstall(ddev);
+	if (priv->irq) {
+		msm_irq_uninstall(ddev);
+		free_irq(priv->irq, ddev);
+		priv->irq = 0;
+	}
 
 	if (kms && kms->funcs) {
 		kms->funcs->destroy(kms);
@@ -872,8 +882,24 @@ static int msm_drm_component_init(struct device *dev)
 		drm_crtc_vblank_reset(crtc);
 
 	if (kms) {
+		int irq;
+
 		pm_runtime_get_sync(dev);
-		ret = drm_irq_install(ddev, platform_get_irq(pdev, 0));
+		irq = platform_get_irq(pdev, 0);
+		if (irq < 0) {
+			pm_runtime_put_sync(dev);
+			ret = irq;
+			dev_err(dev, "failed to get the display IRQ\\n");
+			goto fail;
+		}
+		msm_irq_preinstall(ddev);
+		ret = request_irq(irq, msm_irq, 0, ddev->driver->name, ddev);
+		if (!ret) {
+			priv->irq = irq;
+			ret = msm_irq_postinstall(ddev);
+			if (ret)
+				free_irq(irq, ddev);
+		}
 		pm_runtime_put_sync(dev);
 		if (ret < 0) {
 			dev_err(dev, "failed to install IRQ handler\n");
@@ -1768,25 +1794,9 @@ static struct drm_driver msm_driver = {
 	.open               = msm_open,
 	.postclose          = msm_postclose,
 	.lastclose          = msm_lastclose,
-	.irq_handler        = msm_irq,
-	.irq_preinstall     = msm_irq_preinstall,
-	.irq_postinstall    = msm_irq_postinstall,
-	.irq_uninstall      = msm_irq_uninstall,
-	.gem_free_object_unlocked    = msm_gem_free_object,
-	.gem_vm_ops         = &vm_ops,
 	.dumb_create        = msm_gem_dumb_create,
 	.dumb_map_offset    = msm_gem_dumb_map_offset,
-	.prime_handle_to_fd = drm_gem_prime_handle_to_fd,
-	.prime_fd_to_handle = drm_gem_prime_fd_to_handle,
-	.gem_prime_export   = drm_gem_prime_export,
-	.gem_prime_import   = msm_gem_prime_import,
-	.gem_prime_pin      = msm_gem_prime_pin,
-	.gem_prime_unpin    = msm_gem_prime_unpin,
-	.gem_prime_get_sg_table = msm_gem_prime_get_sg_table,
 	.gem_prime_import_sg_table = msm_gem_prime_import_sg_table,
-	.gem_prime_vmap     = msm_gem_prime_vmap,
-	.gem_prime_vunmap   = msm_gem_prime_vunmap,
-	.gem_prime_mmap     = msm_gem_prime_mmap,
 	.ioctls             = msm_ioctls,
 	.num_ioctls         = ARRAY_SIZE(msm_ioctls),
 	.fops               = &fops,
@@ -2343,3 +2353,6 @@ MODULE_SOFTDEP("pre: msm-mmrm");
 MODULE_AUTHOR("Rob Clark <robdclark@gmail.com");
 MODULE_DESCRIPTION("MSM DRM Driver");
 MODULE_LICENSE("GPL");
+
+/* dma-buf symbols live in the DMA_BUF namespace */
+MODULE_IMPORT_NS(DMA_BUF);

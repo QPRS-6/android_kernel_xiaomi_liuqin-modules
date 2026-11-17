@@ -222,8 +222,8 @@ int msm_gem_mmap_obj(struct drm_gem_object *obj,
 {
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
 
-	vma->vm_flags &= ~VM_PFNMAP;
-	vma->vm_flags |= VM_MIXEDMAP;
+	vm_flags_clear(vma, VM_PFNMAP);
+	vm_flags_set(vma, VM_MIXEDMAP);
 
 	if (msm_obj->flags & MSM_BO_WC) {
 		vma->vm_page_prot = pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
@@ -766,8 +766,12 @@ static void *get_vaddr(struct drm_gem_object *obj, unsigned madv)
 					goto fail;
 			}
 
-			msm_obj->vaddr =
-				dma_buf_vmap(obj->import_attach->dmabuf);
+			struct iosys_map map;
+
+			if (dma_buf_vmap(obj->import_attach->dmabuf, &map))
+				ret = -ENOMEM;
+			else
+				msm_obj->vaddr = map.vaddr;
 		} else {
 			msm_obj->vaddr = vmap(pages, obj->size >> PAGE_SHIFT,
 				VM_MAP, PAGE_KERNEL);
@@ -913,8 +917,9 @@ int msm_gem_cpu_prep(struct drm_gem_object *obj, uint32_t op, ktime_t *timeout)
 		op & MSM_PREP_NOSYNC ? 0 : timeout_to_jiffies(timeout);
 	long ret;
 
-	ret = dma_resv_wait_timeout_rcu(msm_obj->resv, write,
-						  true,  remain);
+	ret = dma_resv_wait_timeout(msm_obj->resv,
+			write ? DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ,
+			true, remain);
 	if (ret == 0)
 		return remain == 0 ? -EBUSY : -ETIMEDOUT;
 	else if (ret < 0)
@@ -986,21 +991,8 @@ void msm_gem_describe(struct drm_gem_object *obj, struct seq_file *m)
 		seq_puts(m, "\n");
 	}
 
-	rcu_read_lock();
-	fobj = rcu_dereference(robj->fence);
-	if (fobj) {
-		unsigned int i, shared_count = fobj->shared_count;
-
-		for (i = 0; i < shared_count; i++) {
-			fence = rcu_dereference(fobj->shared[i]);
-			describe_fence(fence, "Shared", m);
-		}
-	}
-
-	fence = rcu_dereference(robj->fence_excl);
-	if (fence)
-		describe_fence(fence, "Exclusive", m);
-	rcu_read_unlock();
+	/* the dma_resv internals are private now, let the core dump them */
+	dma_resv_describe(robj, m);
 
 	mutex_unlock(&msm_obj->lock);
 }
@@ -1025,6 +1017,42 @@ void msm_gem_describe_objects(struct list_head *list, struct seq_file *m)
 #endif
 
 /* don't call directly!  Use drm_gem_object_put() and friends */
+
+static const struct vm_operations_struct msm_gem_vm_ops = {
+	.fault = msm_gem_fault,
+	.open = drm_gem_vm_open,
+	.close = drm_gem_vm_close,
+};
+
+
+static int msm_gem_object_vmap(struct drm_gem_object *obj,
+		struct iosys_map *map)
+{
+	void *vaddr = msm_gem_prime_vmap(obj);
+
+	if (!vaddr)
+		return -ENOMEM;
+	iosys_map_set_vaddr(map, vaddr);
+	return 0;
+}
+
+static void msm_gem_object_vunmap(struct drm_gem_object *obj,
+		struct iosys_map *map)
+{
+	msm_gem_prime_vunmap(obj, map->vaddr);
+}
+
+static const struct drm_gem_object_funcs msm_gem_object_funcs = {
+	.free = msm_gem_free_object,
+	.pin = msm_gem_prime_pin,
+	.unpin = msm_gem_prime_unpin,
+	.get_sg_table = msm_gem_prime_get_sg_table,
+	.vmap = msm_gem_object_vmap,
+	.vunmap = msm_gem_object_vunmap,
+	.mmap = msm_gem_mmap_obj,
+	.vm_ops = &msm_gem_vm_ops,
+};
+
 void msm_gem_free_object(struct drm_gem_object *obj)
 {
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
@@ -1197,6 +1225,7 @@ static struct drm_gem_object *_msm_gem_new(struct drm_device *dev,
 		to_msm_bo(obj)->vram_node = &vma->node;
 
 		drm_gem_private_object_init(dev, obj, size);
+		obj->funcs = &msm_gem_object_funcs;
 
 		pages = get_pages(obj);
 		if (IS_ERR(pages)) {
@@ -1290,6 +1319,7 @@ struct drm_gem_object *msm_gem_import(struct drm_device *dev,
 		goto fail;
 
 	drm_gem_private_object_init(dev, obj, size);
+	obj->funcs = &msm_gem_object_funcs;
 
 	msm_obj = to_msm_bo(obj);
 	mutex_lock(&msm_obj->lock);
@@ -1357,7 +1387,7 @@ static void *_msm_gem_kernel_new(struct drm_device *dev, uint32_t size,
 	return vaddr;
 err:
 	if (locked)
-		drm_gem_object_put_locked(obj);
+		drm_gem_object_put(obj);
 	else
 		drm_gem_object_put(obj);
 
@@ -1389,7 +1419,7 @@ void msm_gem_kernel_put(struct drm_gem_object *bo,
 	msm_gem_unpin_iova(bo, aspace);
 
 	if (locked)
-		drm_gem_object_put_locked(bo);
+		drm_gem_object_put(bo);
 	else
 		drm_gem_object_put(bo);
 }

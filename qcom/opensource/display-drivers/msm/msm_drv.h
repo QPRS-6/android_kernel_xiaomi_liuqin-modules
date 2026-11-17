@@ -933,6 +933,9 @@ struct msm_drm_private {
 
 	struct drm_device *dev;
 
+	/* display IRQ, registered manually since drm_irq_install() is gone */
+	int irq;
+
 	struct msm_kms *kms;
 
 	struct sde_power_handle phandle;

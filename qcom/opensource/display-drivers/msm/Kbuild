@@ -133,6 +133,8 @@ msm_drm-$(CONFIG_DRM_MSM_DP) += dp/dp_altmode.o \
 				dp/dp_panel.o \
 				dp/dp_link.o \
 				dp/dp_ctrl.o \
+				msm_vendor_stubs.o \
+				msm_vendor_stubs_gen.o \
 				dp/dp_audio.o \
 				dp/dp_debug.o \
 				dp/dp_hpd.o \

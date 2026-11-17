@@ -51,7 +51,7 @@ struct msm_mmu_funcs {
 	void (*destroy)(struct msm_mmu *mmu);
 	bool (*is_domain_secure)(struct msm_mmu *mmu);
 	int (*set_attribute)(struct msm_mmu *mmu,
-			enum iommu_attr attr, void *data);
+			int attr, void *data);
 	int (*one_to_one_map)(struct msm_mmu *mmu, uint32_t iova,
 			uint32_t dest_address, uint32_t size, int prot);
 	int (*one_to_one_unmap)(struct msm_mmu *mmu, uint32_t dest_address,
