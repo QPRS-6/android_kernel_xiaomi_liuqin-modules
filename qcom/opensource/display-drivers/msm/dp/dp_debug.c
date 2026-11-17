@@ -5,11 +5,30 @@
 
 #include <linux/debugfs.h>
 #include <linux/slab.h>
-#include <drm/drm_dp_mst_helper.h>
+#include <drm/display/drm_dp_mst_helper.h>
 #include <drm/drm_probe_helper.h>
 
 #include "dp_power.h"
 #include "dp_catalog.h"
+
+/*
+ * debugfs_create_bool() and friends return void in this kernel, but this code
+ * checks the returned dentry. Wrap it so the checks keep working (a NULL
+ * dentry is reported as "no error").
+ */
+static inline struct dentry *dp_debugfs_create_bool(const char *name,
+		umode_t mode, struct dentry *parent, bool *value)
+{
+	debugfs_create_bool(name, mode, parent, value);
+	return NULL;
+}
+
+static inline struct dentry *dp_debugfs_create_ulong(const char *name,
+		umode_t mode, struct dentry *parent, unsigned long *value)
+{
+	debugfs_create_ulong(name, mode, parent, value);
+	return NULL;
+}
 #include "dp_aux.h"
 #include "dp_debug.h"
 #include "drm/drm_connector.h"
@@ -2058,7 +2077,7 @@ static int dp_debug_init_hdcp(struct dp_debug_private *debug,
 	int rc = 0;
 	struct dentry *file;
 
-	file = debugfs_create_bool("hdcp_wait_sink_sync", 0644, dir,
+	file = dp_debugfs_create_bool("hdcp_wait_sink_sync", 0644, dir,
 			&debug->dp_debug.hdcp_wait_sink_sync);
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
@@ -2067,7 +2086,7 @@ static int dp_debug_init_hdcp(struct dp_debug_private *debug,
 		return rc;
 	}
 
-	file = debugfs_create_bool("force_encryption", 0644, dir,
+	file = dp_debugfs_create_bool("force_encryption", 0644, dir,
 			&debug->dp_debug.force_encryption);
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
@@ -2205,7 +2224,7 @@ static int dp_debug_init_sim(struct dp_debug_private *debug, struct dentry *dir)
 		return rc;
 	}
 
-	file = debugfs_create_bool("skip_uevent", 0644, dir,
+	file = dp_debugfs_create_bool("skip_uevent", 0644, dir,
 			&debug->dp_debug.skip_uevent);
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
@@ -2214,7 +2233,7 @@ static int dp_debug_init_sim(struct dp_debug_private *debug, struct dentry *dir)
 		return rc;
 	}
 
-	file = debugfs_create_bool("force_multi_func", 0644, dir,
+	file = dp_debugfs_create_bool("force_multi_func", 0644, dir,
 			&debug->hpd->force_multi_func);
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
@@ -2232,7 +2251,7 @@ static int dp_debug_init_dsc_fec(struct dp_debug_private *debug,
 	int rc = 0;
 	struct dentry *file;
 
-	file = debugfs_create_bool("dsc_feature_enable", 0644, dir,
+	file = dp_debugfs_create_bool("dsc_feature_enable", 0644, dir,
 			&debug->parser->dsc_feature_enable);
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
@@ -2241,7 +2260,7 @@ static int dp_debug_init_dsc_fec(struct dp_debug_private *debug,
 		return rc;
 	}
 
-	file = debugfs_create_bool("fec_feature_enable", 0644, dir,
+	file = dp_debugfs_create_bool("fec_feature_enable", 0644, dir,
 			&debug->parser->fec_feature_enable);
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
@@ -2303,7 +2322,7 @@ static int dp_debug_init_feature_toggle(struct dp_debug_private *debug,
 	int rc = 0;
 	struct dentry *file;
 
-	file = debugfs_create_bool("ssc_enable", 0644, dir,
+	file = dp_debugfs_create_bool("ssc_enable", 0644, dir,
 			&debug->pll->ssc_en);
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
@@ -2312,7 +2331,7 @@ static int dp_debug_init_feature_toggle(struct dp_debug_private *debug,
 		return rc;
 	}
 
-	file = debugfs_create_bool("widebus_mode", 0644, dir,
+	file = dp_debugfs_create_bool("widebus_mode", 0644, dir,
 			&debug->parser->has_widebus);
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
@@ -2330,7 +2349,7 @@ static int dp_debug_init_configs(struct dp_debug_private *debug,
 	int rc = 0;
 	struct dentry *file;
 
-	file = debugfs_create_ulong("connect_notification_delay_ms", 0644, dir,
+	file = dp_debugfs_create_ulong("connect_notification_delay_ms", 0644, dir,
 		&debug->dp_debug.connect_notification_delay_ms);
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);

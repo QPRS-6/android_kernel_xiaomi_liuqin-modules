@@ -7,6 +7,7 @@
 #include <linux/of_gpio.h>
 #include <linux/of_platform.h>
 
+#include <linux/pinctrl/consumer.h>
 #include "dp_parser.h"
 #include "dp_debug.h"
 

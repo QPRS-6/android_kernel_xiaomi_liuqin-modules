@@ -19,6 +19,7 @@
 #include "sde_crtc.h"
 #include "sde_rm.h"
 #include "sde_vm.h"
+#include <drm/drm_framebuffer.h>
 #include <drm/drm_probe_helper.h>
 
 #define BL_NODE_NAME_SIZE 32
@@ -2721,9 +2722,10 @@ sde_connector_best_encoder(struct drm_connector *connector)
 
 static struct drm_encoder *
 sde_connector_atomic_best_encoder(struct drm_connector *connector,
-		struct drm_connector_state *connector_state)
+		struct drm_atomic_state *state)
 {
 	struct sde_connector *c_conn;
+	struct drm_connector_state *connector_state;
 	struct drm_encoder *encoder = NULL;
 
 	if (!connector) {
@@ -2732,6 +2734,7 @@ sde_connector_atomic_best_encoder(struct drm_connector *connector,
 	}
 
 	c_conn = to_sde_connector(connector);
+	connector_state = drm_atomic_get_new_connector_state(state, connector);
 
 	if (c_conn->ops.atomic_best_encoder)
 		encoder = c_conn->ops.atomic_best_encoder(connector,

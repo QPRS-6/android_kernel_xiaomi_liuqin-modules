@@ -3561,7 +3561,7 @@ static int sde_cache_parse_dt(struct device_node *np,
 	llcc_slice_putd(slice);
 
 	if (test_bit(SDE_MDP_LLCC_DISP_LR, &sde_cfg->mdp[0].features)) {
-		slice = llcc_slice_getd(LLCC_DISLFT);
+		slice = llcc_slice_getd(LLCC_DISP_LFT);
 		if (IS_ERR_OR_NULL(slice)) {
 			SDE_ERROR("failed to get disp left system cache %ld\n",
 				PTR_ERR(slice));
@@ -3576,7 +3576,7 @@ static int sde_cache_parse_dt(struct device_node *np,
 			sc_cfg[SDE_SYS_CACHE_DISP_LEFT].llcc_slice_size);
 		llcc_slice_putd(slice);
 
-		slice = llcc_slice_getd(LLCC_DISRGHT);
+		slice = llcc_slice_getd(LLCC_DISP_RGHT);
 		if (IS_ERR_OR_NULL(slice)) {
 			SDE_ERROR("failed to get disp right system cache %ld\n",
 				PTR_ERR(slice));

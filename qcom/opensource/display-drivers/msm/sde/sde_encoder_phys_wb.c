@@ -6,6 +6,7 @@
 
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
 #include <linux/debugfs.h>
+#include <drm/drm_framebuffer.h>
 #include <drm/sde_drm.h>
 
 #include "sde_encoder_phys.h"

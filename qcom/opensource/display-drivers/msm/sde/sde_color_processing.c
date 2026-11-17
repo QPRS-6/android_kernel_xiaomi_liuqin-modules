@@ -8,6 +8,7 @@
 
 #include <linux/dma-buf.h>
 #include <linux/string.h>
+#include <drm/drm_framebuffer.h>
 #include <drm/msm_drm_pp.h>
 #include "sde_color_processing.h"
 #include "sde_kms.h"
