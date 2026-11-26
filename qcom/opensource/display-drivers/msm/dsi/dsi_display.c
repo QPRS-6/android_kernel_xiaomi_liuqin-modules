@@ -10,10 +10,12 @@
 #include <linux/err.h>
 
 #include "msm_drv.h"
+#include "msm_firstcommit_diag.h"
 #include "sde_connector.h"
 #include "sde_encoder.h"
 #include "msm_mmu.h"
 #include "dsi_display.h"
+#include "dsi_backlight_liuqin.h"
 #include "dsi_panel.h"
 #include "dsi_ctrl.h"
 #include "dsi_ctrl_hw.h"
@@ -25,12 +27,13 @@
 #include <drm/drm_mipi_dsi.h>
 #include <linux/delay.h>
 
-/* debugfs_create_bool() returns void in this kernel */
+/* debugfs_create_bool() returns void in this kernel; return the non-NULL
+ * parent so IS_ERR_OR_NULL() checks keep treating creation as success. */
 static inline struct dentry *dsi_debugfs_create_bool(const char *name,
 		umode_t mode, struct dentry *parent, bool *value)
 {
 	debugfs_create_bool(name, mode, parent, value);
-	return NULL;
+	return parent;
 }
 
 
@@ -63,6 +66,78 @@ static const struct of_device_id dsi_display_dt_match[] = {
 	{.compatible = "qcom,dsi-display"},
 	{}
 };
+
+/*
+ * The global deferred-probe timeout is one-shot: a device that returns
+ * -EPROBE_DEFER during (or after) that final pass can remain unbound forever
+ * if no further supplier binds. Panel supplies can complete behind the DSI
+ * controller/PHY chain, which made the primary display come up on only some
+ * boots. Keep a bounded, delayed re-probe so the display converges without
+ * relying on the next unrelated driver bind.
+ */
+#define DSI_DISPLAY_RETRY_ATTEMPTS 15
+#define DSI_DISPLAY_RETRY_DELAY_MS 2000
+
+static DEFINE_MUTEX(dsi_display_retry_lock);
+static struct platform_device *dsi_display_retry_pdev[MAX_DSI_ACTIVE_DISPLAY];
+static unsigned int dsi_display_retry_count[MAX_DSI_ACTIVE_DISPLAY];
+
+static void dsi_display_retry_worker(struct work_struct *work)
+{
+	int i;
+
+	for (i = 0; i < MAX_DSI_ACTIVE_DISPLAY; i++) {
+		struct platform_device *pdev;
+
+		mutex_lock(&dsi_display_retry_lock);
+		pdev = dsi_display_retry_pdev[i];
+		dsi_display_retry_pdev[i] = NULL;
+		mutex_unlock(&dsi_display_retry_lock);
+		if (!pdev)
+			continue;
+
+		int ret = device_attach(&pdev->dev);
+
+		if (ret < 0)
+			DSI_DEBUG("retry attach %s failed: %d\n",
+					dev_name(&pdev->dev), ret);
+		put_device(&pdev->dev);
+	}
+}
+static DECLARE_DELAYED_WORK(dsi_display_retry_work, dsi_display_retry_worker);
+
+static void dsi_display_schedule_retry(struct platform_device *pdev, int index)
+{
+	bool queue = false;
+
+	if (index < 0 || index >= MAX_DSI_ACTIVE_DISPLAY)
+		return;
+
+	mutex_lock(&dsi_display_retry_lock);
+	if (!dsi_display_retry_pdev[index]) {
+		get_device(&pdev->dev);
+		dsi_display_retry_pdev[index] = pdev;
+	}
+	if (dsi_display_retry_count[index] < DSI_DISPLAY_RETRY_ATTEMPTS) {
+		dsi_display_retry_count[index]++;
+		queue = true;
+	}
+	mutex_unlock(&dsi_display_retry_lock);
+
+	if (queue)
+		mod_delayed_work(system_wq, &dsi_display_retry_work,
+				msecs_to_jiffies(DSI_DISPLAY_RETRY_DELAY_MS));
+}
+
+static void dsi_display_clear_retry(int index)
+{
+	if (index < 0 || index >= MAX_DSI_ACTIVE_DISPLAY)
+		return;
+
+	mutex_lock(&dsi_display_retry_lock);
+	dsi_display_retry_count[index] = 0;
+	mutex_unlock(&dsi_display_retry_lock);
+}
 
 bool is_skip_op_required(struct dsi_display *display)
 {
@@ -254,16 +329,17 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 
 	/* scale backlight */
 	bl_scale = panel->bl_config.bl_scale;
-	bl_temp = bl_lvl * bl_scale / MAX_BL_SCALE_LEVEL;
+	bl_temp = (u64)bl_lvl * bl_scale / MAX_BL_SCALE_LEVEL;
 
 	bl_scale_sv = panel->bl_config.bl_scale_sv;
-	bl_temp = (u32)bl_temp * bl_scale_sv / MAX_SV_BL_SCALE_LEVEL;
+	bl_temp = bl_temp * bl_scale_sv / MAX_SV_BL_SCALE_LEVEL;
 
 	/* use bl_temp as index of dimming bl lut to find the dimming panel backlight */
 	if (bl_temp != 0 && panel->bl_config.dimming_bl_lut &&
+	    bl_temp < ARRAY_SIZE(panel->bl_config.dimming_bl_lut->mapped_bl) &&
 	    bl_temp < panel->bl_config.dimming_bl_lut->length &&
 	    !dsi_panel_mi_doze_ignores_bl(panel)) {
-		DSI_DEBUG("before dimming bl_temp = %u, after dimming bl_temp = %lu\n",
+		DSI_DEBUG("before dimming bl_temp = %llu, after dimming bl_temp = %u\n",
 			bl_temp, panel->bl_config.dimming_bl_lut->mapped_bl[bl_temp]);
 		bl_temp = panel->bl_config.dimming_bl_lut->mapped_bl[bl_temp];
 	}
@@ -643,7 +719,7 @@ static void dsi_display_parse_demura_data(struct dsi_display *display)
 		DSI_DEBUG("Dummy panel ID node present for this display\n");
 		display->panel_id = ~0x0;
 	} else {
-		DSI_DEBUG("panel id found: %lx\n", display->panel_id);
+		DSI_DEBUG("panel id found: %llx\n", display->panel_id);
 	}
 }
 
@@ -4274,6 +4350,7 @@ static int dsi_display_res_init(struct dsi_display *display)
 			rc = PTR_ERR(ctrl->phy);
 			DSI_ERR("failed to get phy controller, rc=%d\n", rc);
 			dsi_ctrl_put(ctrl->ctrl);
+			ctrl->ctrl = NULL;
 			ctrl->phy = NULL;
 			goto error_ctrl_put;
 		}
@@ -4293,6 +4370,15 @@ static int dsi_display_res_init(struct dsi_display *display)
 	}
 
 	display->panel->te_using_watchdog_timer |= display->sw_te_using_wd;
+	/* M81 panel and touch share their power continuity with the bootloader.
+	 * Defer on the real KTZ provider before taking a temporary rail vote or
+	 * publishing bindable resources; a later bind failure must not cycle them.
+	 */
+	if (liuqin_backlight_supported(display->panel)) {
+		rc = liuqin_backlight_ready(display->panel);
+		if (rc)
+			goto error_panel_put;
+	}
 
 	if (!dsi_display_validate_panel_resources(display)) {
 		rc = -EINVAL;
@@ -4350,11 +4436,14 @@ static int dsi_display_res_init(struct dsi_display *display)
 	return 0;
 error_panel_put:
 	dsi_panel_put(display->panel);
+	display->panel = NULL;
 error_ctrl_put:
 	for (i = i - 1; i >= 0; i--) {
 		ctrl = &display->ctrl[i];
 		dsi_ctrl_put(ctrl->ctrl);
 		dsi_phy_put(ctrl->phy);
+		ctrl->ctrl = NULL;
+		ctrl->phy = NULL;
 	}
 
 	return rc;
@@ -4366,16 +4455,20 @@ static int dsi_display_res_deinit(struct dsi_display *display)
 	int i;
 	struct dsi_display_ctrl *ctrl;
 
+	if (display->panel) {
+		/* MI device detachment drains active hardware ioctls before release. */
+		dsi_display_mi_deinit(display);
+		dsi_panel_put(display->panel);
+		display->panel = NULL;
+	}
 	display_for_each_ctrl(i, display) {
 		ctrl = &display->ctrl[i];
-		dsi_phy_put(ctrl->phy);
-		dsi_ctrl_put(ctrl->ctrl);
-	}
-
-	if (display->panel) {
-		dsi_display_mi_deinit(display);
-		dsi_panel_mi_deinit(display->panel);
-		dsi_panel_put(display->panel);
+		if (ctrl->phy)
+			dsi_phy_put(ctrl->phy);
+		if (ctrl->ctrl)
+			dsi_ctrl_put(ctrl->ctrl);
+		ctrl->phy = NULL;
+		ctrl->ctrl = NULL;
 	}
 
 	return rc;
@@ -5028,21 +5121,26 @@ static int dsi_display_get_dfps_timing(struct dsi_display *display,
 	struct dsi_dfps_capabilities dfps_caps;
 	struct dsi_display_mode per_ctrl_mode;
 	struct dsi_mode_info *timing;
-	struct dsi_ctrl *m_ctrl;
 
 	int rc = 0;
 
-	if (!display || !adj_mode) {
+	if (!display || !display->panel || !adj_mode) {
 		DSI_ERR("Invalid params\n");
 		return -EINVAL;
 	}
-	m_ctrl = display->ctrl[display->clk_master_idx].ctrl;
 
-	dsi_panel_get_dfps_caps(display->panel, &dfps_caps);
+	rc = dsi_panel_get_dfps_caps(display->panel, &dfps_caps);
+	if (rc)
+		return rc;
 	if (!dfps_caps.dfps_support) {
 		DSI_ERR("dfps not supported by panel\n");
 		return -EINVAL;
 	}
+
+	/* M81's canonical DFPS modes can change both front porches. */
+	rc = dsi_panel_mi_get_dfps_timing(display->panel, adj_mode);
+	if (rc != -ENOENT)
+		return rc;
 
 	per_ctrl_mode = *adj_mode;
 	adjust_timing_by_ctrl_count(display, &per_ctrl_mode, false);
@@ -5359,6 +5457,10 @@ static int _dsi_display_dev_deinit(struct dsi_display *display)
 		return -EINVAL;
 	}
 
+	/* A char ioctl can wait for display_lock. Drain it before taking that
+	 * mutex, not from the nested resource teardown that releases its panel.
+	 */
+	dsi_display_clone_disconnect(display);
 	mutex_lock(&display->display_lock);
 
 	rc = dsi_display_res_deinit(display);
@@ -5659,6 +5761,63 @@ static int dsi_display_pre_acquire(void *data)
 	return 0;
 }
 
+/* Caller holds display_lock. Bind owns driver initializations/clock clients,
+ * not the controller/PHY references acquired by dsi_display_res_init().
+ */
+static void dsi_display_bind_cleanup(struct dsi_display *display,
+		unsigned int initialized, bool host_initialized, bool panel_initialized)
+{
+	struct dsi_display_ctrl *ctrl;
+	int rc;
+
+	if (panel_initialized) {
+		rc = dsi_panel_drv_deinit(display->panel);
+		if (rc)
+			DSI_ERR("panel bind cleanup failed: %d\n", rc);
+	}
+	if (host_initialized) {
+		rc = dsi_display_mipi_host_deinit(display);
+		if (rc)
+			DSI_ERR("DSI host bind cleanup failed: %d\n", rc);
+	}
+	/* The clock manager owns its client list, including clients whose
+	 * deregister operation failed. Stop it while initialized controllers exist.
+	 */
+	if (display->mdp_clk_handle) {
+		rc = dsi_deregister_clk_handle(display->mdp_clk_handle);
+		if (rc)
+			DSI_ERR("MDP clock client cleanup failed: %d\n", rc);
+		display->mdp_clk_handle = NULL;
+	}
+	if (display->dsi_clk_handle) {
+		rc = dsi_deregister_clk_handle(display->dsi_clk_handle);
+		if (rc)
+			DSI_ERR("DSI clock client cleanup failed: %d\n", rc);
+		display->dsi_clk_handle = NULL;
+	}
+	if (display->clk_mngr) {
+		rc = dsi_display_clk_mngr_deregister(display->clk_mngr);
+		if (rc)
+			DSI_ERR("DSI clock manager cleanup failed: %d\n", rc);
+		display->clk_mngr = NULL;
+	}
+	while (initialized) {
+		ctrl = &display->ctrl[--initialized];
+		ctrl->ctrl->post_cmd_tx_workq = NULL;
+		memset(&ctrl->ctrl->clk_cb, 0, sizeof(ctrl->ctrl->clk_cb));
+		memset(&ctrl->phy->clk_cb, 0, sizeof(ctrl->phy->clk_cb));
+		ctrl->ctrl->drm_dev = NULL;
+		rc = dsi_phy_drv_deinit(ctrl->phy);
+		if (rc)
+			DSI_ERR("DSI PHY bind cleanup failed: %d\n", rc);
+		rc = dsi_ctrl_drv_deinit(ctrl->ctrl);
+		if (rc)
+			DSI_ERR("DSI controller bind cleanup failed: %d\n", rc);
+	}
+	display->drm_dev = NULL;
+	(void)dsi_display_debugfs_deinit(display);
+}
+
 /**
  * dsi_display_bind - bind dsi device with controlling device
  * @dev:        Pointer to base of platform device
@@ -5685,6 +5844,8 @@ static int dsi_display_bind(struct device *dev,
 		.vm_post_hw_acquire = dsi_display_pre_acquire,
 	};
 	int i, rc = 0;
+	unsigned int initialized = 0;
+	bool host_initialized = false, panel_initialized = false;
 
 	if (!dev || !pdev || !master) {
 		DSI_ERR("invalid param(s), dev %pK, pdev %pK, master %pK\n",
@@ -5718,6 +5879,11 @@ static int dsi_display_bind(struct device *dev,
 	}
 
 	mutex_lock(&display->display_lock);
+	if (liuqin_backlight_supported(display->panel)) {
+		rc = liuqin_backlight_ready(display->panel);
+		if (rc)
+			goto error;
+	}
 
 	rc = dsi_display_validate_split_link(display);
 	if (rc) {
@@ -5743,7 +5909,7 @@ static int dsi_display_bind(struct device *dev,
 		if (rc) {
 			DSI_ERR("[%s] failed to initialize ctrl[%d], rc=%d\n",
 			       display->name, i, rc);
-			goto error_ctrl_deinit;
+			goto cleanup;
 		}
 		display_ctrl->ctrl->horiz_index = i;
 
@@ -5752,8 +5918,9 @@ static int dsi_display_bind(struct device *dev,
 			DSI_ERR("[%s] Failed to initialize phy[%d], rc=%d\n",
 				display->name, i, rc);
 			(void)dsi_ctrl_drv_deinit(display_ctrl->ctrl);
-			goto error_ctrl_deinit;
+			goto cleanup;
 		}
+		initialized++;
 
 		display_ctrl->ctrl->post_cmd_tx_workq = display->post_cmd_tx_workq;
 		memcpy(&info.c_clks[i],
@@ -5784,28 +5951,28 @@ static int dsi_display_bind(struct device *dev,
 
 	display->clk_mngr = dsi_display_clk_mngr_register(&info);
 	if (IS_ERR_OR_NULL(display->clk_mngr)) {
-		rc = PTR_ERR(display->clk_mngr);
+		rc = display->clk_mngr ? PTR_ERR(display->clk_mngr) : -ENOMEM;
 		display->clk_mngr = NULL;
 		DSI_ERR("dsi clock registration failed, rc = %d\n", rc);
-		goto error_ctrl_deinit;
+		goto cleanup;
 	}
 
 	handle = dsi_register_clk_handle(display->clk_mngr, client1);
 	if (IS_ERR_OR_NULL(handle)) {
-		rc = PTR_ERR(handle);
+		rc = handle ? PTR_ERR(handle) : -ENOMEM;
 		DSI_ERR("failed to register %s client, rc = %d\n",
 		       client1, rc);
-		goto error_clk_deinit;
+		goto cleanup;
 	} else {
 		display->dsi_clk_handle = handle;
 	}
 
 	handle = dsi_register_clk_handle(display->clk_mngr, client2);
 	if (IS_ERR_OR_NULL(handle)) {
-		rc = PTR_ERR(handle);
+		rc = handle ? PTR_ERR(handle) : -ENOMEM;
 		DSI_ERR("failed to register %s client, rc = %d\n",
 		       client2, rc);
-		goto error_clk_client_deinit;
+		goto cleanup;
 	} else {
 		display->mdp_clk_handle = handle;
 	}
@@ -5820,14 +5987,14 @@ static int dsi_display_bind(struct device *dev,
 		if (rc) {
 			DSI_ERR("[%s] failed to register ctrl clk_cb[%d], rc=%d\n",
 			       display->name, i, rc);
-			goto error_ctrl_deinit;
+			goto cleanup;
 		}
 
 		rc = dsi_phy_clk_cb_register(display_ctrl->phy, &clk_cb);
 		if (rc) {
 			DSI_ERR("[%s] failed to register phy clk_cb[%d], rc=%d\n",
 			       display->name, i, rc);
-			goto error_ctrl_deinit;
+			goto cleanup;
 		}
 	}
 
@@ -5836,20 +6003,21 @@ static int dsi_display_bind(struct device *dev,
 	if (rc) {
 		DSI_ERR("[%s] failed to initialize mipi host, rc=%d\n",
 		       display->name, rc);
-		goto error_ctrl_deinit;
+		goto cleanup;
 	}
+	host_initialized = true;
 
 	rc = dsi_panel_drv_init(display->panel, &display->host);
 	if (rc) {
 		if (rc != -EPROBE_DEFER)
 			DSI_ERR("[%s] failed to initialize panel driver, rc=%d\n",
 			       display->name, rc);
-		goto error_host_deinit;
+		goto cleanup;
 	}
+	panel_initialized = true;
 
 	DSI_INFO("Successfully bind display panel '%s %s'\n", display->name,
 			display->panel->te_using_watchdog_timer ? "as sim panel" : "");
-	display->drm_dev = drm;
 
 	display_for_each_ctrl(i, display) {
 		display_ctrl = &display->ctrl[i];
@@ -5862,30 +6030,19 @@ static int dsi_display_bind(struct device *dev,
 		if (rc) {
 			DSI_ERR("[%s] failed to set phy clk freq, rc=%d\n",
 					display->name, rc);
-			goto error;
+			goto cleanup;
 		}
 	}
+	display->drm_dev = drm;
 
 
 	msm_register_vm_event(master, dev, &vm_event_ops, (void *)display);
 
 	goto error;
 
-error_host_deinit:
-	(void)dsi_display_mipi_host_deinit(display);
-error_clk_client_deinit:
-	(void)dsi_deregister_clk_handle(display->dsi_clk_handle);
-error_clk_deinit:
-	(void)dsi_display_clk_mngr_deregister(display->clk_mngr);
-error_ctrl_deinit:
-	for (i = i - 1; i >= 0; i--) {
-		display_ctrl = &display->ctrl[i];
-		(void)dsi_phy_drv_deinit(display_ctrl->phy);
-		(void)dsi_ctrl_drv_deinit(display_ctrl->ctrl);
-		dsi_ctrl_put(display_ctrl->ctrl);
-		dsi_phy_put(display_ctrl->phy);
-	}
-	(void)dsi_display_debugfs_deinit(display);
+cleanup:
+	dsi_display_bind_cleanup(display, initialized, host_initialized,
+			panel_initialized);
 error:
 	mutex_unlock(&display->display_lock);
 	return rc;
@@ -5900,10 +6057,8 @@ error:
 static void dsi_display_unbind(struct device *dev,
 		struct device *master, void *data)
 {
-	struct dsi_display_ctrl *display_ctrl;
 	struct dsi_display *display;
 	struct platform_device *pdev = to_platform_device(dev);
-	int i, rc = 0;
 
 	if (!dev || !pdev || !master) {
 		DSI_ERR("invalid param(s)\n");
@@ -5916,31 +6071,11 @@ static void dsi_display_unbind(struct device *dev,
 		return;
 	}
 
+	dsi_display_clone_disconnect(display);
 	mutex_lock(&display->display_lock);
 
-	rc = dsi_display_mipi_host_deinit(display);
-	if (rc)
-		DSI_ERR("[%s] failed to deinit mipi hosts, rc=%d\n",
-		       display->name,
-		       rc);
-
-	display_for_each_ctrl(i, display) {
-		display_ctrl = &display->ctrl[i];
-
-		rc = dsi_phy_drv_deinit(display_ctrl->phy);
-		if (rc)
-			DSI_ERR("[%s] failed to deinit phy%d driver, rc=%d\n",
-			       display->name, i, rc);
-
-		display->ctrl->ctrl->post_cmd_tx_workq = NULL;
-		rc = dsi_ctrl_drv_deinit(display_ctrl->ctrl);
-		if (rc)
-			DSI_ERR("[%s] failed to deinit ctrl%d driver, rc=%d\n",
-			       display->name, i, rc);
-	}
-
+	dsi_display_bind_cleanup(display, display->ctrl_count, true, true);
 	atomic_set(&display->clkrate_change_pending, 0);
-	(void)dsi_display_debugfs_deinit(display);
 
 	mutex_unlock(&display->display_lock);
 }
@@ -5989,13 +6124,29 @@ static int dsi_display_init(struct dsi_display *display)
 		if (rc) {
 			DSI_ERR("[%s] failed to enable vregs, rc=%d\n",
 					display->panel->name, rc);
+			/*
+			 * _dsi_display_dev_init() already published sysfs
+			 * attributes and took panel/ctrl/phy references.
+			 * Unwind them before probe teardown so a failed probe
+			 * cannot leave readable sysfs files backed by freed
+			 * memory.
+			 */
+			dsi_display_res_deinit(display);
+			display->panel = NULL;
 			return rc;
 		}
 	}
 
 	rc = component_add(&pdev->dev, &dsi_display_comp_ops);
-	if (rc)
+	if (rc) {
 		DSI_ERR("component add failed, rc=%d\n", rc);
+		if (display->panel) {
+			(void)dsi_pwr_enable_regulator(
+					&display->panel->power_info, false);
+			dsi_display_res_deinit(display);
+			display->panel = NULL;
+		}
+	}
 
 	DSI_DEBUG("component add success: %s\n", display->name);
 end:
@@ -6135,13 +6286,25 @@ int dsi_display_dev_probe(struct platform_device *pdev)
 			goto end;
 	}
 
+	dsi_display_clear_retry(index);
 	return 0;
 end:
+	if (rc == -EPROBE_DEFER)
+		dsi_display_schedule_retry(pdev, index);
+
 	if (display && display->post_cmd_tx_workq)
 		destroy_workqueue(display->post_cmd_tx_workq);
 
-	if (display)
+	if (display) {
+		/*
+		 * The driver core does not clear drvdata on probe failure.
+		 * Remove it together with the sysfs groups torn down above so
+		 * a failed probe cannot leave attributes dereferencing freed
+		 * memory.
+		 */
+		platform_set_drvdata(pdev, NULL);
 		devm_kfree(&pdev->dev, display);
+	}
 
 	return rc;
 }
@@ -7025,6 +7188,10 @@ static int dsi_display_mode_dyn_clk_cpy(struct dsi_display *display,
 
 	count = dst->priv_info->bit_clk_list.count;
 	bit_clk_list = &dst->priv_info->bit_clk_list;
+	/* The copied pointers still belong to src, not to this new submode. */
+	bit_clk_list->rates = NULL;
+	bit_clk_list->front_porches = NULL;
+	bit_clk_list->pixel_clks_khz = NULL;
 	bit_clk_list->front_porches =
 			kcalloc(count, sizeof(u32), GFP_KERNEL);
 	if (!bit_clk_list->front_porches) {
@@ -7058,6 +7225,9 @@ error:
 	kfree(bit_clk_list->rates);
 	kfree(bit_clk_list->front_porches);
 	kfree(bit_clk_list->pixel_clks_khz);
+	bit_clk_list->rates = NULL;
+	bit_clk_list->front_porches = NULL;
+	bit_clk_list->pixel_clks_khz = NULL;
 
 	return rc;
 }
@@ -7103,12 +7273,50 @@ void dsi_display_put_mode(struct dsi_display *display,
 	dsi_panel_put_mode(mode);
 }
 
+static void dsi_display_free_unpublished_modes(struct dsi_display *display,
+		struct dsi_display_mode *owners, u32 owner_count, u32 mode_count)
+{
+	struct dsi_display_mode_priv_info *priv;
+	u32 i, j;
+	bool is_owner;
+
+	/* Submodes share command/PHY allocations, but own their copied lists. */
+	for (i = 0; i < mode_count; i++) {
+		priv = display->modes[i].priv_info;
+		if (!priv)
+			continue;
+		is_owner = false;
+		for (j = 0; j < owner_count; j++)
+			if (owners[j].priv_info == priv) {
+				is_owner = true;
+				break;
+			}
+		if (is_owner)
+			continue;
+		if (display->panel->dyn_clk_caps.dyn_clk_support) {
+			kfree(priv->bit_clk_list.rates);
+			kfree(priv->bit_clk_list.front_porches);
+			kfree(priv->bit_clk_list.pixel_clks_khz);
+		}
+		kfree(priv);
+	}
+	for (i = 0; i < owner_count; i++) {
+		priv = owners[i].priv_info;
+		kfree(priv->phy_timing_val);
+		kfree(priv->bit_clk_list.rates);
+		kfree(priv->bit_clk_list.front_porches);
+		kfree(priv->bit_clk_list.pixel_clks_khz);
+		dsi_panel_put_mode(&owners[i]);
+	}
+}
+
 int dsi_display_get_modes(struct dsi_display *display,
 			  struct dsi_display_mode **out_modes)
 {
 	struct dsi_dfps_capabilities dfps_caps;
 	struct dsi_display_ctrl *ctrl;
-	struct dsi_host_common_cfg *host = &display->panel->host_config;
+	struct dsi_host_common_cfg *host;
+	struct dsi_display_mode *owners = NULL;
 	bool is_split_link, support_cmd_mode, support_video_mode;
 	u32 num_dfps_rates, timing_mode_count, display_mode_count;
 	u32 sublinks_count, mode_idx, array_idx = 0;
@@ -7116,14 +7324,16 @@ int dsi_display_get_modes(struct dsi_display *display,
 	int i, start, end, rc = -EINVAL;
 	int dsc_modes = 0, nondsc_modes = 0;
 	struct dsi_qsync_capabilities *qsync_caps;
+	u32 owner_count = 0;
 
-	if (!display || !out_modes) {
+	if (!display || !display->panel || !out_modes) {
 		DSI_ERR("Invalid params\n");
 		return -EINVAL;
 	}
 
 	*out_modes = NULL;
 	ctrl = &display->ctrl[0];
+	host = &display->panel->host_config;
 
 	mutex_lock(&display->display_lock);
 
@@ -7150,6 +7360,11 @@ int dsi_display_get_modes(struct dsi_display *display,
 	dyn_clk_caps = &(display->panel->dyn_clk_caps);
 
 	timing_mode_count = display->panel->num_timing_nodes;
+	owners = kcalloc(timing_mode_count, sizeof(*owners), GFP_KERNEL);
+	if (!owners) {
+		rc = -ENOMEM;
+		goto error;
+	}
 
 	/* Validate command line timing */
 	if ((display->cmdline_timing != NO_OVERRIDE) &&
@@ -7161,7 +7376,6 @@ int dsi_display_get_modes(struct dsi_display *display,
 		int topology_override = NO_OVERRIDE;
 		bool is_preferred = false;
 		u32 frame_threshold_us = ctrl->ctrl->frame_threshold_time_us;
-		struct msm_dyn_clk_list *bit_clk_list;
 
 		memset(&display_mode, 0, sizeof(display_mode));
 
@@ -7173,6 +7387,7 @@ int dsi_display_get_modes(struct dsi_display *display,
 				   display->name, mode_idx);
 			goto error;
 		}
+		owners[owner_count++] = display_mode;
 
 		/*
 		 * Update the host_config.dst_format for compressed RGB101010 pixel format.
@@ -7241,15 +7456,15 @@ int dsi_display_get_modes(struct dsi_display *display,
 
 		start = array_idx;
 		for (i = 0; i < num_dfps_rates; i++) {
-			struct dsi_display_mode *sub_mode =
-					&display->modes[array_idx];
+			struct dsi_display_mode *sub_mode;
 			u32 curr_refresh_rate;
 
-			if (!sub_mode) {
-				DSI_ERR("invalid mode data\n");
-				rc = -EFAULT;
+			if (array_idx >= display_mode_count) {
+				DSI_ERR("mode count exceeds allocated cache\n");
+				rc = -EINVAL;
 				goto error;
 			}
+			sub_mode = &display->modes[array_idx];
 
 			memcpy(sub_mode, &display_mode, sizeof(display_mode));
 			array_idx++;
@@ -7294,8 +7509,14 @@ int dsi_display_get_modes(struct dsi_display *display,
 				sub_mode->priv_info->qsync_min_fps = sub_mode->timing.qsync_min_fps;
 			}
 
-			dsi_display_get_dfps_timing(display, sub_mode,
+			rc = dsi_display_get_dfps_timing(display, sub_mode,
 					curr_refresh_rate);
+			if (rc) {
+				DSI_ERR("[%s] invalid DFPS mode idx %u fps %u: %d\n",
+					display->name, mode_idx,
+					sub_mode->timing.refresh_rate, rc);
+				goto error;
+			}
 			dsi_panel_mi_override_dfps_vfp(display->panel, sub_mode);
 			sub_mode->panel_mode_caps = DSI_OP_VIDEO_MODE;
 		}
@@ -7308,18 +7529,24 @@ int dsi_display_get_modes(struct dsi_display *display,
 			display->modes[start].is_preferred = true;
 		}
 
-		bit_clk_list = &display_mode.priv_info->bit_clk_list;
-		if (support_video_mode && dfps_caps.dfps_support) {
-			if (dyn_clk_caps->dyn_clk_support) {
-				kfree(bit_clk_list->rates);
-				kfree(bit_clk_list->front_porches);
-				kfree(bit_clk_list->pixel_clks_khz);
-			}
-
-			kfree(display_mode.priv_info);
-		}
 	}
 
+	/* Transfer shared commands/PHY data only after every mode is valid. */
+	for (i = 0; i < owner_count; i++) {
+		struct dsi_display_mode_priv_info *priv = owners[i].priv_info;
+
+		if (!(owners[i].panel_mode_caps & DSI_OP_VIDEO_MODE) ||
+		    !dfps_caps.dfps_support)
+			continue;
+		if (dyn_clk_caps->dyn_clk_support) {
+			kfree(priv->bit_clk_list.rates);
+			kfree(priv->bit_clk_list.front_porches);
+			kfree(priv->bit_clk_list.pixel_clks_khz);
+		}
+		kfree(priv);
+	}
+	kfree(owners);
+	owners = NULL;
 	if (dsc_modes && nondsc_modes)
 		display->panel->dsc_switch_supported = true;
 
@@ -7329,6 +7556,9 @@ exit:
 
 error:
 	if (rc) {
+		dsi_display_free_unpublished_modes(display, owners,
+				owner_count, array_idx);
+		kfree(owners);
 		kfree(display->modes);
 		display->modes = NULL;
 	}
@@ -8618,6 +8848,7 @@ int dsi_display_enable(struct dsi_display *display)
 {
 	int rc = 0;
 	struct dsi_display_mode *mode;
+	static atomic_t pps_diag = ATOMIC_INIT(0);
 
 	if (!display || !display->panel) {
 		DSI_ERR("Invalid params\n");
@@ -8646,8 +8877,14 @@ int dsi_display_enable(struct dsi_display *display)
 		}
 
 		display->panel->panel_initialized = true;
+		display->panel->power_mode = SDE_MODE_DPMS_ON;
+		dsi_display_mi_notify(display, DSI_DISPLAY_MI_POWER,
+				      SDE_MODE_DPMS_ON);
 		DSI_DEBUG("cont splash enabled, display enable not required\n");
 		dsi_display_panel_id_notification(display);
+		if (msm_firstcommit_diag_take(&pps_diag))
+			pr_info("DSI_PPS_HANDOFF result=0 sent=0 reason=splash_or_tvm panel_id=%llx\n",
+					display->panel_id);
 
 		return 0;
 	}
@@ -8677,6 +8914,14 @@ int dsi_display_enable(struct dsi_display *display)
 			mode->priv_info->vdc_enabled) &&
 		!(mode->dsi_mode_flags & DSI_MODE_FLAG_DMS_FPS)) {
 		rc = dsi_panel_update_pps(display->panel);
+		if (msm_firstcommit_diag_take(&pps_diag))
+			pr_info("DSI_PPS_HANDOFF result=%d sent=%u reason=panel_enable flags=%x rc_profile=%x first_bpg=%u dec_delay=%u nfl_bpg=%u pic=%ux%u\n",
+					rc, !rc, mode->dsi_mode_flags, mode->priv_info->dsc.rc_profile,
+					mode->priv_info->dsc.config.first_line_bpg_offset,
+					mode->priv_info->dsc.config.initial_dec_delay,
+					mode->priv_info->dsc.config.nfl_bpg_offset,
+					mode->priv_info->dsc.config.pic_width,
+					mode->priv_info->dsc.config.pic_height);
 		if (rc) {
 			DSI_ERR("[%s] panel pps cmd update failed, rc=%d\n",
 				display->name, rc);
@@ -8754,9 +8999,9 @@ int dsi_display_post_enable(struct dsi_display *display)
 				display->name, rc);
 	}
 
-	dsi_panel_acquire_panel_lock(display->panel);
-	dsi_panel_mi_esd_irq_ctrl(display->panel, true);
-	dsi_panel_release_panel_lock(display->panel);
+	/* Error IRQs are armed by the bridge only after post-enable succeeds
+	 * and the required first frame/backlight handoff has completed.
+	 */
 	dsi_display_mi_set_allowed(display, true);
 	dsi_display_mi_update_dimming(display);
 
@@ -8765,6 +9010,11 @@ int dsi_display_post_enable(struct dsi_display *display)
 		dsi_display_clk_ctrl(display->dsi_clk_handle,
 			DSI_ALL_CLKS, DSI_CLK_OFF);
 
+	if (!rc) {
+		display->panel->power_mode = SDE_MODE_DPMS_ON;
+		dsi_display_mi_notify(display, DSI_DISPLAY_MI_POWER,
+				      SDE_MODE_DPMS_ON);
+	}
 	mutex_unlock(&display->display_lock);
 	return rc;
 }
@@ -8780,8 +9030,10 @@ int dsi_display_pre_disable(struct dsi_display *display)
 
 	dsi_display_mi_set_allowed(display, false);
 	dsi_panel_acquire_panel_lock(display->panel);
-	dsi_panel_mi_esd_irq_ctrl(display->panel, false);
+	rc = dsi_panel_mi_esd_irq_ctrl(display->panel, false);
 	dsi_panel_release_panel_lock(display->panel);
+	if (rc)
+		DSI_ERR("[%s] ESD wake disable failed: %d\n", display->name, rc);
 
 	mutex_lock(&display->display_lock);
 
@@ -8942,7 +9194,7 @@ int dsi_display_update_dyn_bit_clk(struct dsi_display *display,
 		DSI_DEBUG("dynamic bit clock rate cleared\n");
 		return 0;
 	} else if (display->dyn_bit_clk < mode->priv_info->min_dsi_clk_hz) {
-		DSI_ERR("dynamic bit clock rate %llu smaller than minimum value:%llu\n",
+		DSI_ERR("dynamic bit clock rate %u smaller than minimum value:%llu\n",
 				display->dyn_bit_clk, mode->priv_info->min_dsi_clk_hz);
 		return -EINVAL;
 	}

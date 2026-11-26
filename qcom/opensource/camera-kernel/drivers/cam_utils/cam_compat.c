@@ -340,6 +340,7 @@ end:
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
 #include <linux/qcom-iommu-util.h>
+#include <linux/delay.h>
 void cam_check_iommu_faults(struct iommu_domain *domain,
 	struct cam_smmu_pf_info *pf_info)
 {
@@ -397,25 +398,31 @@ int cam_req_mgr_ordered_list_cmp(void *priv,
 		list_entry(head_2, struct cam_subdev, list));
 }
 
-int cam_compat_util_get_dmabuf_va(struct dma_buf *dmabuf, uintptr_t *vaddr)
+int cam_compat_util_get_dmabuf_va(struct dma_buf *dmabuf,
+	struct iosys_map *mapping, uintptr_t *vaddr)
 {
-	struct dma_buf_map mapping;
-	int error_code = dma_buf_vmap(dmabuf, &mapping);
+	int rc;
 
-	if (error_code)
-		*vaddr = 0;
-	else
-		*vaddr = (mapping.is_iomem) ?
-			(uintptr_t)mapping.vaddr_iomem : (uintptr_t)mapping.vaddr;
+	*vaddr = 0;
+	rc = dma_buf_vmap_unlocked(dmabuf, mapping);
+	if (rc)
+		return rc;
+	/* KMD callers dereference normal RAM; never cast __iomem into it. */
+	if (mapping->is_iomem) {
+		dma_buf_vunmap_unlocked(dmabuf, mapping);
+		iosys_map_clear(mapping);
+		return -EOPNOTSUPP;
+	}
+	*vaddr = (uintptr_t)mapping->vaddr;
 
-	return error_code;
+	return 0;
 }
 
-void cam_compat_util_put_dmabuf_va(struct dma_buf *dmabuf, void *vaddr)
+void cam_compat_util_put_dmabuf_va(struct dma_buf *dmabuf,
+	struct iosys_map *mapping)
 {
-	struct dma_buf_map mapping = DMA_BUF_MAP_INIT_VADDR(vaddr);
-
-	dma_buf_vunmap(dmabuf, &mapping);
+	dma_buf_vunmap_unlocked(dmabuf, mapping);
+	iosys_map_clear(mapping);
 }
 
 int cam_get_ddr_type(void)
@@ -444,7 +451,8 @@ int cam_req_mgr_ordered_list_cmp(void *priv,
 		list_entry(head_2, struct cam_subdev, list));
 }
 
-int cam_compat_util_get_dmabuf_va(struct dma_buf *dmabuf, uintptr_t *vaddr)
+int cam_compat_util_get_dmabuf_va(struct dma_buf *dmabuf,
+	struct iosys_map *mapping, uintptr_t *vaddr)
 {
 	int error_code = 0;
 	void *addr = dma_buf_vmap(dmabuf);
@@ -454,14 +462,17 @@ int cam_compat_util_get_dmabuf_va(struct dma_buf *dmabuf, uintptr_t *vaddr)
 		error_code = -ENOSPC;
 	} else {
 		*vaddr = (uintptr_t)addr;
+		iosys_map_set_vaddr(mapping, addr);
 	}
 
 	return error_code;
 }
 
-void cam_compat_util_put_dmabuf_va(struct dma_buf *dmabuf, void *vaddr)
+void cam_compat_util_put_dmabuf_va(struct dma_buf *dmabuf,
+	struct iosys_map *mapping)
 {
-	dma_buf_vunmap(dmabuf, vaddr);
+	dma_buf_vunmap(dmabuf, mapping->vaddr);
+	iosys_map_clear(mapping);
 }
 
 int cam_get_ddr_type(void)

@@ -19,7 +19,7 @@
 #include <linux/workqueue.h>
 #include <linux/platform_device.h>
 #include <linux/soc/qcom/llcc-qcom.h>
-#include <linux/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/soc/qcom/smem.h>
 #include <linux/dma-mapping.h>
 #include <linux/reset.h>
@@ -77,6 +77,12 @@ int md_eva_static_dump_register(const char *name, u64 virt, u64 phys, u64 size)
 {
 	struct list_head *head_node;
 	struct eva_static_md *temp_node = NULL;
+	int rc;
+
+	if (!name || !virt || !size || !IS_ALIGNED(size, sizeof(u32)))
+		return -EINVAL;
+	if (!msm_minidump_enabled())
+		return -ENODEV;
 
 	head_node = dump_array[CVP_STATIC_DUMP];
 
@@ -84,7 +90,7 @@ int md_eva_static_dump_register(const char *name, u64 virt, u64 phys, u64 size)
 	temp_node = kzalloc(sizeof(struct eva_static_md), GFP_KERNEL);
 	if (!temp_node) {
 		dprintk(CVP_ERR, "Memory allocation failed for static list node\n");
-		return 1;
+		return -ENOMEM;
 	}
 	INIT_LIST_HEAD(&temp_node->list);
 
@@ -95,14 +101,16 @@ int md_eva_static_dump_register(const char *name, u64 virt, u64 phys, u64 size)
 		temp_node->md_entry.virt_addr = (uintptr_t)virt;
 		temp_node->md_entry.phys_addr = phys;
 		temp_node->md_entry.size = size;
-		if (msm_minidump_add_region(&temp_node->md_entry) < 0) {
+		rc = msm_minidump_add_region(&temp_node->md_entry);
+		if (rc < 0) {
 			dprintk(CVP_ERR, "Failed to add \"%s\" data in \
 			Minidump\n", name);
-			return 1;
+			kfree(temp_node);
+			return rc;
 		} else {
 			dprintk(CVP_INFO,
 				"add region success for \"%s\" with virt addr:\
-				0x%x, phy addr: 0x%x, size: %d",
+				0x%llx, phy addr: 0x%llx, size: %llu",
 				temp_node->md_entry.name, temp_node->md_entry.virt_addr,
 				temp_node->md_entry.phys_addr, temp_node->md_entry.size);
 
@@ -111,20 +119,26 @@ int md_eva_static_dump_register(const char *name, u64 virt, u64 phys, u64 size)
 		}
 	} else {
 		dprintk(CVP_ERR, "Minidump is NOT enabled!\n");
-		return 1;
+		kfree(temp_node);
+		return -ENODEV;
 	}
 }
 
-void md_eva_static_dump_unregister(void)
+int md_eva_static_dump_unregister(void)
 {
 	struct eva_static_md *cursor, *temp;
+	int rc, ret = 0;
 
 	list_for_each_entry_safe(cursor, temp, &head_node_static_dump, list) {
-		if (msm_minidump_remove_region(&cursor->md_entry))
+		rc = msm_minidump_remove_region(&cursor->md_entry);
+		if (rc) {
 			dprintk(CVP_ERR,
 			    "minidump remove region failed for \"%s\"\n",
 			    cursor->md_entry.name);
-		else
+			if (!ret)
+				ret = rc;
+			continue;
+		} else
 			dprintk(CVP_ERR, "successfully removed static region \"%s\" \
 				from minidump driver\n", cursor->md_entry.name);
 		list_del(&cursor->list);
@@ -132,6 +146,7 @@ void md_eva_static_dump_unregister(void)
 	}
 	if (list_empty(&head_node_static_dump))
 		dprintk(CVP_INFO, "static minidump list is empty now!\n");
+	return ret;
 }
 
 void cvp_va_md_register(char* name, void* notf_blk_ptr)

@@ -37,9 +37,10 @@ static int msm_vidc_deinit_irq(struct msm_vidc_core *core)
 	d_vpr_h("%s: reg_base = %pa, reg_size = %#x\n",
 		__func__, &dt->register_base, dt->register_size);
 
-	if (dt->irq)
+	if (core->irq_requested) {
 		free_irq(dt->irq, core);
-	dt->irq = 0;
+		core->irq_requested = false;
+	}
 
 	if (core->register_base_addr)
 		devm_iounmap(&core->pdev->dev, core->register_base_addr);
@@ -67,12 +68,13 @@ static int msm_vidc_init_irq(struct msm_vidc_core *core)
 		goto exit;
 	}
 
-	rc = devm_request_threaded_irq(&core->pdev->dev, dt->irq, venus_hfi_isr,
+	rc = request_threaded_irq(dt->irq, venus_hfi_isr,
 			venus_hfi_isr_handler, IRQF_TRIGGER_HIGH, "msm-vidc", core);
 	if (rc) {
 		d_vpr_e("%s: Failed to allocate venus IRQ\n", __func__);
 		goto exit;
 	}
+	core->irq_requested = true;
 	disable_irq_nosync(dt->irq);
 
 	d_vpr_h("%s: reg_base = %pa, reg_size = %d\n",
@@ -182,13 +184,17 @@ static int msm_vidc_register_video_device(struct msm_vidc_core *core,
 		V4L2_CAP_META_CAPTURE |
 		V4L2_CAP_META_OUTPUT |
 		V4L2_CAP_STREAMING;
+	video_set_drvdata(&core->vdev[index].vdev, core);
 	rc = video_register_device(&core->vdev[index].vdev,
 					VFL_TYPE_VIDEO, nr);
 	if (rc) {
 		d_vpr_e("Failed to register the video device\n");
 		return rc;
 	}
-	video_set_drvdata(&core->vdev[index].vdev, core);
+	if (core->vdev[index].vdev.num != nr) {
+		video_unregister_device(&core->vdev[index].vdev);
+		return -EBUSY;
+	}
 	//rc = device_create_file(&core->vdev[index].vdev.dev, &dev_attr_link_name);
 	if (rc) {
 		d_vpr_e("Failed to create video device file\n");
@@ -238,7 +244,9 @@ static int msm_vidc_deinitialize_core(struct msm_vidc_core *core)
 	}
 	d_vpr_h("%s()\n", __func__);
 
-	mutex_destroy(&core->lock);
+	cancel_delayed_work_sync(&core->fw_unload_work);
+	cancel_work_sync(&core->ssr_work);
+	cancel_delayed_work_sync(&core->pm_work);
 	msm_vidc_change_core_state(core, MSM_VIDC_CORE_DEINIT, __func__);
 
 	msm_vidc_vmem_free((void **)&core->response_packet);
@@ -254,6 +262,7 @@ static int msm_vidc_deinitialize_core(struct msm_vidc_core *core)
 
 	core->batch_workq = NULL;
 	core->pm_workq = NULL;
+	mutex_destroy(&core->lock);
 
 	return rc;
 }
@@ -328,6 +337,10 @@ static int msm_vidc_remove(struct platform_device* pdev)
 		d_vpr_e("%s: invalid input %pK", __func__, pdev);
 		return -EINVAL;
 	}
+	/* Child CBs have their own drvdata/removal, never a core-shaped cast. */
+	if (of_device_is_compatible(pdev->dev.of_node,
+			"qcom,msm-vidc,context-bank"))
+		return msm_vidc_remove_context_bank(pdev);
 	core = dev_get_drvdata(&pdev->dev);
 	if (!core) {
 		d_vpr_e("%s: invalid core", __func__);
@@ -336,7 +349,11 @@ static int msm_vidc_remove(struct platform_device* pdev)
 
 	d_vpr_h("%s()\n", __func__);
 
+	cancel_delayed_work_sync(&core->fw_unload_work);
+	cancel_work_sync(&core->ssr_work);
 	msm_vidc_core_deinit(core, true);
+	msm_vidc_deinit_irq(core);
+	cancel_delayed_work_sync(&core->pm_work);
 
 	venus_hfi_interface_queues_deinit(core);
 
@@ -348,11 +365,11 @@ static int msm_vidc_remove(struct platform_device* pdev)
 		//&dev_attr_link_name);
 	v4l2_device_unregister(&core->v4l2_dev);
 	sysfs_remove_group(&pdev->dev.kobj, &msm_vidc_core_attr_group);
+	of_platform_depopulate(&pdev->dev);
 
 	msm_vidc_deinit_instance_caps(core);
 	msm_vidc_deinit_core_caps(core);
 
-	msm_vidc_deinit_irq(core);
 	msm_vidc_deinit_platform(pdev);
 	msm_vidc_deinit_dt(pdev);
 	msm_vidc_deinitialize_core(core);
@@ -394,14 +411,12 @@ static int msm_vidc_probe_video_device(struct platform_device *pdev)
 	rc = msm_vidc_init_dt(pdev);
 	if (rc) {
 		d_vpr_e("%s: init dt failed with %d\n", __func__, rc);
-		rc = -EINVAL;
 		goto init_dt_failed;
 	}
 
 	rc = msm_vidc_init_platform(pdev);
 	if (rc) {
 		d_vpr_e("%s: init platform failed with %d\n", __func__, rc);
-		rc = -EINVAL;
 		goto init_plat_failed;
 	}
 
@@ -435,24 +450,10 @@ static int msm_vidc_probe_video_device(struct platform_device *pdev)
 		goto v4l2_reg_failed;
 	}
 
-	/* setup the decoder device */
-	rc = msm_vidc_register_video_device(core, MSM_VIDC_DECODER, nr);
-	if (rc) {
-		d_vpr_e("Failed to register video decoder\n");
-		goto dec_reg_failed;
-	}
-
-	/* setup the encoder device */
-	rc = msm_vidc_register_video_device(core, MSM_VIDC_ENCODER, nr + 1);
-	if (rc) {
-		d_vpr_e("Failed to register video encoder\n");
-		goto enc_reg_failed;
-	}
-
 	rc = msm_vidc_check_mmrm_support(core);
 	if (rc) {
 		d_vpr_e("Failed to check MMRM scaling support\n");
-		rc = 0; /* Ignore error */
+		goto cb_populate_failed;
 	}
 
 	core->debugfs_root = msm_vidc_debugfs_init_core(core);
@@ -472,14 +473,25 @@ static int msm_vidc_probe_video_device(struct platform_device *pdev)
 		d_vpr_e("Failed to trigger probe for sub-devices\n");
 		goto sub_dev_failed;
 	}
+	rc = msm_vidc_check_context_banks(pdev);
+	if (rc)
+		goto sub_dev_failed;
+
+	/* Publish codec nodes only after all real context banks are bound. */
+	rc = msm_vidc_register_video_device(core, MSM_VIDC_DECODER, nr);
+	if (rc)
+		goto sub_dev_failed;
+	rc = msm_vidc_register_video_device(core, MSM_VIDC_ENCODER, nr + 1);
+	if (rc)
+		goto enc_reg_failed;
 
 	return rc;
 
-sub_dev_failed:
-	msm_vidc_unregister_video_device(core, MSM_VIDC_ENCODER);
 enc_reg_failed:
 	msm_vidc_unregister_video_device(core, MSM_VIDC_DECODER);
-dec_reg_failed:
+sub_dev_failed:
+	of_platform_depopulate(&pdev->dev);
+cb_populate_failed:
 	v4l2_device_unregister(&core->v4l2_dev);
 v4l2_reg_failed:
 	sysfs_remove_group(&pdev->dev.kobj, &msm_vidc_core_attr_group);
@@ -490,10 +502,12 @@ init_inst_caps_fail:
 init_core_caps_fail:
 	msm_vidc_deinit_irq(core);
 init_irq_failed:
-	msm_vidc_deinit_platform(pdev);
 init_plat_failed:
-	msm_vidc_deinit_dt(pdev);
+	if (core->platform)
+		msm_vidc_deinit_platform(pdev);
 init_dt_failed:
+	if (core->dt)
+		msm_vidc_deinit_dt(pdev);
 	msm_vidc_deinitialize_core(core);
 init_core_failed:
 	dev_set_drvdata(&pdev->dev, NULL);
@@ -654,6 +668,7 @@ struct platform_driver msm_vidc_driver = {
 		.name = "msm_vidc_v4l2",
 		.of_match_table = msm_vidc_dt_match,
 		.pm = &msm_vidc_pm_ops,
+		.suppress_bind_attrs = true,
 	},
 };
 
@@ -682,5 +697,6 @@ static void __exit msm_vidc_exit(void)
 module_init(msm_vidc_init);
 module_exit(msm_vidc_exit);
 
-MODULE_SOFTDEP("pre: subsys-pil-tz msm-mmrm");
+MODULE_SOFTDEP("pre: qcom_iommu_util videocc-waipio msm-mmrm");
 MODULE_LICENSE("GPL v2");
+MODULE_IMPORT_NS(DMA_BUF);

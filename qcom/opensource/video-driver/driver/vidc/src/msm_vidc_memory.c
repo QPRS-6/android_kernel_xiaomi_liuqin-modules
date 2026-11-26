@@ -7,6 +7,7 @@
 #include <linux/dma-buf.h>
 #include <linux/dma-heap.h>
 #include <linux/dma-mapping.h>
+#include <linux/overflow.h>
 #include <linux/qcom-dma-mapping.h>
 #include <linux/mem-buf.h>
 #include <soc/qcom/secure_buffer.h>
@@ -38,7 +39,7 @@ struct context_bank_info *get_context_bank(struct msm_vidc_core *core,
 		{MSM_VIDC_SECURE_BITSTREAM,     "venus_sec_bitstream"  },
 	};
 
-	if (!region || region > ARRAY_SIZE(buf_region_name))
+	if (!region || region >= ARRAY_SIZE(buf_region_name))
 		goto exit;
 
 	if (buf_region_name[region].region != region)
@@ -132,7 +133,7 @@ void msm_vidc_memory_put_dmabuf(struct msm_vidc_inst *inst, struct dma_buf *dmab
 		}
 	}
 	if (!found) {
-		i_vpr_e(inst, "%s: invalid dmabuf %#x\n", __func__, dmabuf);
+		i_vpr_e(inst, "%s: invalid dmabuf %pK\n", __func__, dmabuf);
 		return;
 	}
 
@@ -185,16 +186,25 @@ int msm_vidc_memory_map(struct msm_vidc_core *core, struct msm_vidc_map *map)
 	struct dma_buf_attachment *attach = NULL;
 	struct sg_table *table = NULL;
 	struct context_bank_info *cb = NULL;
+	struct scatterlist *sg;
+	u64 base = 0, end = 0, total = 0, cb_end;
+	int i;
 
-	if (!core || !map) {
+	if (!core || !core->dt || !map || IS_ERR_OR_NULL(map->dmabuf) ||
+	    !map->dmabuf->size) {
 		d_vpr_e("%s: invalid params\n",	__func__);
 		return -EINVAL;
 	}
 
 	if (map->refcount) {
+		if (map->refcount == U32_MAX)
+			return -EOVERFLOW;
 		map->refcount++;
 		goto exit;
 	}
+	/* An unknown exporter is not evidence of a secure buffer. */
+	if (IS_ERR(to_mem_buf_vmperm(map->dmabuf)))
+		return -EOPNOTSUPP;
 
 	/* reject non-secure mapping request for a secure buffer(or vice versa) */
 	if (map->region == MSM_VIDC_NON_SECURE || map->region == MSM_VIDC_NON_SECURE_PIXEL) {
@@ -242,36 +252,79 @@ int msm_vidc_memory_map(struct msm_vidc_core *core, struct msm_vidc_map *map)
 	 * required buffer size
 	 */
 	attach->dma_map_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
+#if (KERNEL_VERSION(6, 0, 0) > LINUX_VERSION_CODE)
 	if (core->dt->sys_cache_present)
 		attach->dma_map_attrs |=
 			DMA_ATTR_IOMMU_USE_UPSTREAM_HINT;
+#else
+	/*
+	 * The real 6.6 DMA protection hook translates this legacy system-cache
+	 * policy for coherent and secure context banks alike.
+	 */
+	if (core->dt->sys_cache_present)
+		attach->dma_map_attrs |= DMA_ATTR_SYS_CACHE;
+#endif
 
+#if (KERNEL_VERSION(6, 0, 0) <= LINUX_VERSION_CODE)
+	table = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
+#else
 	table = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+#endif
 	if (IS_ERR_OR_NULL(table)) {
 		rc = PTR_ERR(table) ? PTR_ERR(table) : -ENOMEM;
 		d_vpr_e("Failed to map table\n");
 		goto error_table;
 	}
-	if (!table->sgl) {
-		d_vpr_e("sgl is NULL\n");
-		rc = -ENOMEM;
+	if (!table->sgl || !table->nents) {
+		d_vpr_e("mapped scatterlist is empty\n");
+		rc = -EINVAL;
 		goto error_sg;
 	}
 
-	map->device_addr = table->sgl->dma_address;
+	/* HFI describes one linear IOVA span; never truncate a scattered map. */
+	for_each_sg(table->sgl, sg, table->nents, i) {
+		u64 addr = sg_dma_address(sg), len = sg_dma_len(sg);
+
+		if (!len)
+			continue;
+		if (!total)
+			base = addr;
+		else if (addr != end) {
+			rc = -EINVAL;
+			goto error_sg;
+		}
+		if (check_add_overflow(addr, len, &end) ||
+		    check_add_overflow(total, len, &total)) {
+			rc = -EOVERFLOW;
+			goto error_sg;
+		}
+	}
+	cb_end = (u64)cb->addr_range.start + cb->addr_range.size;
+	if (total < map->dmabuf->size || !cb->addr_range.size ||
+	    base < cb->addr_range.start || end > cb_end || end > (1ULL << 32)) {
+		d_vpr_e("DMA mapping does not fit the firmware context-bank span\n");
+		rc = -ERANGE;
+		goto error_sg;
+	}
+
+	map->device_addr = base;
 	map->table = table;
 	map->attach = attach;
 	map->refcount++;
 
 exit:
 	d_vpr_l(
-		"%s: type %11s, device_addr %#x, refcount %d, region %d\n",
+		"%s: type %11s, device_addr %#llx, refcount %d, region %d\n",
 		__func__, buf_name(map->type), map->device_addr, map->refcount, map->region);
 
 	return 0;
 
 error_sg:
+#if (KERNEL_VERSION(6, 0, 0) <= LINUX_VERSION_CODE)
+	dma_buf_unmap_attachment_unlocked(attach, table, DMA_BIDIRECTIONAL);
+#else
 	dma_buf_unmap_attachment(attach, table, DMA_BIDIRECTIONAL);
+#endif
 error_table:
 	dma_buf_detach(map->dmabuf, attach);
 error_attach:
@@ -297,13 +350,17 @@ int msm_vidc_memory_unmap(struct msm_vidc_core *core,
 	}
 
 	d_vpr_l(
-		"%s: type %11s, device_addr %#x, refcount %d, region %d\n",
+		"%s: type %11s, device_addr %#llx, refcount %d, region %d\n",
 		__func__, buf_name(map->type), map->device_addr, map->refcount, map->region);
 
 	if (map->refcount)
 		goto exit;
 
+#if (KERNEL_VERSION(6, 0, 0) <= LINUX_VERSION_CODE)
+	dma_buf_unmap_attachment_unlocked(map->attach, map->table, DMA_BIDIRECTIONAL);
+#else
 	dma_buf_unmap_attachment(map->attach, map->table, DMA_BIDIRECTIONAL);
+#endif
 	dma_buf_detach(map->dmabuf, map->attach);
 
 	map->device_addr = 0x0;
@@ -320,7 +377,7 @@ int msm_vidc_vmem_alloc(unsigned long size, void **mem, const char *msg)
 
 	if (*mem) {
 		d_vpr_e("%s: error: double alloc\n", msg);
-		rc = -EINVAL;
+		return -EINVAL;
 	}
 
 	*mem = vzalloc(size);
@@ -343,19 +400,21 @@ void msm_vidc_vmem_free(void **addr)
 int msm_vidc_memory_alloc(struct msm_vidc_core *core, struct msm_vidc_alloc *mem)
 {
 	int rc = 0;
-	int size = 0;
+	size_t size;
 	struct dma_heap *heap;
 	char *heap_name = NULL;
-	struct mem_buf_lend_kernel_arg lend_arg;
+	struct mem_buf_lend_kernel_arg lend_arg = { 0 };
 	int vmids[1];
 	int perms[1];
 
-	if (!mem) {
+	if (!core || !mem || !mem->size) {
 		d_vpr_e("%s: invalid params\n", __func__);
 		return -EINVAL;
 	}
 
-	size = ALIGN(mem->size, SZ_4K);
+	if (mem->dmabuf || mem->kvaddr)
+		return -EBUSY;
+	size = ALIGN((size_t)mem->size, SZ_4K);
 
 	if (mem->secure) {
 		switch (mem->region) {
@@ -386,10 +445,11 @@ int msm_vidc_memory_alloc(struct msm_vidc_core *core, struct msm_vidc_alloc *mem
 		goto error;
 	}
 	mem->dmabuf = dma_heap_buffer_alloc(heap, size, 0, 0);
+	dma_heap_put(heap);
 	if (IS_ERR_OR_NULL(mem->dmabuf)) {
 		d_vpr_e("%s: dma heap %s alloc failed\n", __func__, heap_name);
+		rc = mem->dmabuf ? PTR_ERR(mem->dmabuf) : -ENOMEM;
 		mem->dmabuf = NULL;
-		rc = -ENOMEM;
 		goto error;
 	}
 
@@ -411,22 +471,42 @@ int msm_vidc_memory_alloc(struct msm_vidc_core *core, struct msm_vidc_alloc *mem
 	}
 
 	if (mem->map_kernel) {
-		dma_buf_begin_cpu_access(mem->dmabuf, DMA_BIDIRECTIONAL);
+		rc = dma_buf_begin_cpu_access(mem->dmabuf, DMA_BIDIRECTIONAL);
+		if (rc)
+			goto error;
 
 #if (KERNEL_VERSION(5, 15, 0) > LINUX_VERSION_CODE)
 		mem->kvaddr = dma_buf_vmap(mem->dmabuf);
 		if (!mem->kvaddr) {
 			d_vpr_e("%s: kernel map failed\n", __func__);
+			dma_buf_end_cpu_access(mem->dmabuf, DMA_BIDIRECTIONAL);
 			rc = -EIO;
 			goto error;
 		}
 #else
+#if (KERNEL_VERSION(6, 0, 0) <= LINUX_VERSION_CODE)
+		rc = dma_buf_vmap_unlocked(mem->dmabuf, &mem->dmabuf_map);
+#else
 		rc = dma_buf_vmap(mem->dmabuf, &mem->dmabuf_map);
+#endif
 		if (rc) {
 			d_vpr_e("%s: kernel map failed\n", __func__);
-			rc = -EIO;
+			dma_buf_end_cpu_access(mem->dmabuf, DMA_BIDIRECTIONAL);
 			goto error;
 		}
+#if (KERNEL_VERSION(5, 18, 0) <= LINUX_VERSION_CODE)
+		if (mem->dmabuf_map.is_iomem || iosys_map_is_null(&mem->dmabuf_map)) {
+#if (KERNEL_VERSION(6, 0, 0) <= LINUX_VERSION_CODE)
+			dma_buf_vunmap_unlocked(mem->dmabuf, &mem->dmabuf_map);
+#else
+			dma_buf_vunmap(mem->dmabuf, &mem->dmabuf_map);
+#endif
+			iosys_map_clear(&mem->dmabuf_map);
+			dma_buf_end_cpu_access(mem->dmabuf, DMA_BIDIRECTIONAL);
+			rc = -EOPNOTSUPP;
+			goto error;
+		}
+#endif
 		mem->kvaddr = mem->dmabuf_map.vaddr;
 #endif
 	}
@@ -441,7 +521,8 @@ int msm_vidc_memory_alloc(struct msm_vidc_core *core, struct msm_vidc_alloc *mem
 	return 0;
 
 error:
-	msm_vidc_memory_free(core, mem);
+	if (mem->dmabuf)
+		msm_vidc_memory_free(core, mem);
 	return rc;
 }
 
@@ -466,10 +547,14 @@ int msm_vidc_memory_free(struct msm_vidc_core *core, struct msm_vidc_alloc *mem)
 #if (KERNEL_VERSION(5, 15, 0) > LINUX_VERSION_CODE)
 		dma_buf_vunmap(mem->dmabuf, mem->kvaddr);
 #else
+#if (KERNEL_VERSION(6, 0, 0) <= LINUX_VERSION_CODE)
+		dma_buf_vunmap_unlocked(mem->dmabuf, &mem->dmabuf_map);
+#else
 		dma_buf_vunmap(mem->dmabuf, &mem->dmabuf_map);
 #endif
+#endif
 		mem->kvaddr = NULL;
-		dma_buf_end_cpu_access(mem->dmabuf, DMA_BIDIRECTIONAL);
+		rc = dma_buf_end_cpu_access(mem->dmabuf, DMA_BIDIRECTIONAL);
 	}
 
 	if (mem->dmabuf) {
@@ -537,7 +622,7 @@ void msm_memory_free(struct msm_vidc_inst *inst, void *vidc_buf)
 
 	/* sanitize buffer addr */
 	if (hdr->buf != vidc_buf) {
-		i_vpr_e(inst, "%s: invalid buf addr %#x\n", __func__, vidc_buf);
+		i_vpr_e(inst, "%s: invalid buf addr %pK\n", __func__, vidc_buf);
 		return;
 	}
 
@@ -550,7 +635,7 @@ void msm_memory_free(struct msm_vidc_inst *inst, void *vidc_buf)
 
 	/* catch double-free request */
 	if (!hdr->busy) {
-		i_vpr_e(inst, "%s: double free request. type %s, addr %#x\n", __func__,
+		i_vpr_e(inst, "%s: double free request. type %s, addr %pK\n", __func__,
 			pool->name, vidc_buf);
 		return;
 	}

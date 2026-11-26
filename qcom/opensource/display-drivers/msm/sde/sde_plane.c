@@ -28,6 +28,7 @@
 
 #include "msm_prop.h"
 #include "msm_drv.h"
+#include "msm_firstcommit_diag.h"
 
 #include "sde_kms.h"
 #include "sde_fence.h"
@@ -728,6 +729,9 @@ static inline void _sde_plane_set_scanout(struct drm_plane *plane,
 	struct msm_gem_address_space *aspace = NULL;
 	int ret, mode;
 	bool secure = false;
+	static atomic_t rgba_diag = ATOMIC_INIT(0);
+	static atomic_t rgbx_diag = ATOMIC_INIT(0);
+	static atomic_t other_diag = ATOMIC_INIT(0);
 
 	if (!plane || !pstate || !pipe_cfg || !fb) {
 		SDE_ERROR(
@@ -780,6 +784,33 @@ static inline void _sde_plane_set_scanout(struct drm_plane *plane,
 		 */
 		psde->is_error = true;
 	} else if (psde->pipe_hw->ops.setup_sourceaddress) {
+		atomic_t *format_diag = &other_diag;
+
+		/* Do not let the initial RGBA FB consume every observation before
+		 * the composer's RGBX bootanimation starts. Two actual successful
+		 * imported layouts per format class, six total, with no reset knob.
+		 */
+		if (fb->format->format == DRM_FORMAT_ABGR8888)
+			format_diag = &rgba_diag;
+		else if (fb->format->format == DRM_FORMAT_XBGR8888)
+			format_diag = &rgbx_diag;
+		if (!secure && fb->obj[0] && fb->obj[0]->import_attach &&
+		    atomic_read(&msm_firstcommit_diag_armed) &&
+		    atomic_add_unless(format_diag, 1, 2))
+			pr_info("SDE_SCANOUT_LAYOUT plane=%u pipe=%u fb=%u fourcc=%x modifier=%llx width=%u height=%u fb_pitch0=%u fb_offset0=%u fetch=%u total=%u data_pitch=%u data_size=%u data_addr=%x meta_pitch=%u meta_size=%u meta_addr=%x rect=%u\n",
+					plane->base.id, psde->pipe, fb->base.id,
+					fb->format->format, fb->modifier,
+					fb->width, fb->height,
+					fb->pitches[0], fb->offsets[0],
+					pipe_cfg->layout.format->fetch_mode,
+					pipe_cfg->layout.total_size,
+					pipe_cfg->layout.plane_pitch[0],
+					pipe_cfg->layout.plane_size[0],
+					pipe_cfg->layout.plane_addr[0],
+					pipe_cfg->layout.plane_pitch[2],
+					pipe_cfg->layout.plane_size[2],
+					pipe_cfg->layout.plane_addr[2],
+					pstate->multirect_index);
 		SDE_EVT32_VERBOSE(psde->pipe_hw->idx,
 				pipe_cfg->layout.width,
 				pipe_cfg->layout.height,
@@ -1599,7 +1630,7 @@ static int sde_plane_rot_atomic_check(struct drm_plane *plane,
 			!psde->pipe_sblk->in_rot_format_list ||
 			!(psde->features & BIT(SDE_SSPP_TRUE_INLINE_ROT))) {
 			SDE_ERROR_PLANE(psde,
-			    "wrong config rt:%d/%d nrt:%d fmt:%d h:%d 0x%x\n",
+			    "wrong config rt:%d/%d nrt:%d fmt:%d h:%d 0x%llx\n",
 				!psde->pipe_sblk->in_rot_maxdwnscale_rt_num,
 				!psde->pipe_sblk->in_rot_maxdwnscale_rt_denom,
 				!psde->pipe_sblk->in_rot_maxdwnscale_nrt,
@@ -2340,12 +2371,12 @@ static int _sde_atomic_check_pre_downscale(struct sde_plane *psde,
 
 	if (pd_x && !_sde_plane_has_pre_downscale(psde)) {
 		SDE_ERROR_PLANE(psde,
-			"hw does not support pre-downscale X: 0x%x\n",
+			"hw does not support pre-downscale X: 0x%llx\n",
 			psde->features);
 		ret = -EINVAL;
 	} else if (pd_y && !(psde->features & BIT(SDE_SSPP_PREDOWNSCALE_Y))) {
 		SDE_ERROR_PLANE(psde,
-			"hw does not support pre-downscale Y: 0x%x\n",
+			"hw does not support pre-downscale Y: 0x%llx\n",
 			psde->features);
 		ret = -EINVAL;
 	} else if (!min_ratio_numer || !min_ratio_denom) {
@@ -2859,7 +2890,7 @@ static void _sde_plane_sspp_setup_sys_cache(struct sde_plane *psde,
 
 	prev_rd_en = pstate->sc_cfg.rd_en;
 
-	SDE_DEBUG_PLANE(psde, "features:0x%x\n", psde->features);
+	SDE_DEBUG_PLANE(psde, "features:0x%llx\n", psde->features);
 
 	pstate->sc_cfg.rd_en = false;
 	pstate->sc_cfg.rd_scid = 0x0;
@@ -4612,7 +4643,7 @@ void sde_plane_get_frame_data(struct drm_plane *plane,
 		SDE_EVT32(DRMID(plane),  ubwc_stats->error, ubwc_stats->meta_error,
 				SDE_EVTLOG_ERROR);
 		SDE_DEBUG_PLANE(psde, "plane%d ubwc_error %d meta_error %d\n",
-				ubwc_stats->error, ubwc_stats->meta_error);
+				DRMID(plane), ubwc_stats->error, ubwc_stats->meta_error);
 	}
 }
 
@@ -4829,6 +4860,24 @@ static void sde_plane_early_unregister(struct drm_plane *plane)
 	_sde_plane_destroy_debugfs(plane);
 }
 
+static bool sde_plane_format_mod_supported(struct drm_plane *plane,
+		uint32_t format, uint64_t modifier)
+{
+	struct sde_plane *psde;
+	const struct sde_format_extended *format_list;
+
+	if (!plane)
+		return false;
+
+	psde = to_sde_plane(plane);
+	if (!psde->pipe_sblk)
+		return false;
+
+	format_list = psde->is_virtual ? psde->pipe_sblk->virt_format_list :
+			psde->pipe_sblk->format_list;
+	return sde_format_mod_supported(format_list, format, modifier);
+}
+
 static const struct drm_plane_funcs sde_plane_funcs = {
 		.update_plane = drm_atomic_helper_update_plane,
 		.disable_plane = drm_atomic_helper_disable_plane,
@@ -4840,6 +4889,7 @@ static const struct drm_plane_funcs sde_plane_funcs = {
 		.atomic_destroy_state = sde_plane_destroy_state,
 		.late_register = sde_plane_late_register,
 		.early_unregister = sde_plane_early_unregister,
+		.format_mod_supported = sde_plane_format_mod_supported,
 };
 
 static void sde_plane_atomic_update_atomic(struct drm_plane *plane,
@@ -4876,6 +4926,7 @@ struct drm_plane *sde_plane_init(struct drm_device *dev,
 	struct sde_plane *psde;
 	struct msm_drm_private *priv;
 	struct sde_kms *kms;
+	uint64_t modifiers[ARRAY_SIZE(psde->formats) + 1];
 	enum drm_plane_type type;
 	struct sde_vbif_clk_client clk_client;
 	int ret = -EINVAL;
@@ -4967,6 +5018,20 @@ struct drm_plane *sde_plane_init(struct drm_device *dev,
 		goto clean_sspp;
 	}
 
+	/*
+	 * In 6.6, a NULL modifier list becomes LINEAR-only and rejects UBWC
+	 * scanout before our atomic_check callback. Advertise the modifiers
+	 * from this pipe's real catalog, with the callback above filtering the
+	 * format/modifier cross-product to exact supported pairs.
+	 */
+	ret = sde_populate_format_modifiers(format_list, modifiers,
+			ARRAY_SIZE(modifiers));
+	if (ret < 0) {
+		SDE_ERROR("[%u]invalid plane modifier capabilities: %d\n",
+				pipe, ret);
+		goto clean_sspp;
+	}
+
 	if (psde->features & BIT(SDE_SSPP_CURSOR))
 		type = DRM_PLANE_TYPE_CURSOR;
 	else if (primary_plane)
@@ -4975,7 +5040,7 @@ struct drm_plane *sde_plane_init(struct drm_device *dev,
 		type = DRM_PLANE_TYPE_OVERLAY;
 	ret = drm_universal_plane_init(dev, plane, 0xff, &sde_plane_funcs,
 				psde->formats, psde->nformats,
-				NULL, type, NULL);
+				modifiers, type, NULL);
 	if (ret)
 		goto clean_sspp;
 

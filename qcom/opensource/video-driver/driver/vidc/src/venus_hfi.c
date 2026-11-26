@@ -5,7 +5,7 @@
  */
 
 #include <linux/iommu.h>
-#include <linux/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/soc/qcom/smem.h>
 #include <linux/irqreturn.h>
 #include <linux/reset.h>
@@ -16,9 +16,9 @@
 #endif
 #include <linux/of_address.h>
 #include <linux/firmware.h>
-#include <linux/qcom_scm.h>
 #include <linux/soc/qcom/mdt_loader.h>
 #include <linux/iopoll.h>
+#include <linux/overflow.h>
 
 #include "venus_hfi.h"
 #include "msm_vidc_core.h"
@@ -870,16 +870,19 @@ static int __write_queue(struct msm_vidc_iface_q_info *qinfo, u8 *packet,
 }
 
 static int __read_queue(struct msm_vidc_iface_q_info *qinfo, u8 *packet,
-		u32 *pb_tx_req_is_set)
+		u32 packet_size, u32 *pb_tx_req_is_set)
 {
 	struct hfi_queue_header *queue;
-	u32 packet_size_in_words, new_read_idx;
+	u32 packet_bytes, packet_size_in_words, new_read_idx;
+	u32 queue_size_in_words, available_words, tail_bytes;
 	u32 *read_ptr;
 	u32 receive_request = 0;
 	u32 read_idx, write_idx;
+	unsigned long queue_end;
 	int rc = 0;
 
-	if (!qinfo || !packet || !pb_tx_req_is_set) {
+	if (!qinfo || !packet || !pb_tx_req_is_set ||
+	    packet_size < VIDC_IFACEQ_MIN_PKT_SIZE) {
 		d_vpr_e("%s: invalid params %pK %pK %pK\n",
 			__func__, qinfo, packet, pb_tx_req_is_set);
 		return -EINVAL;
@@ -887,6 +890,17 @@ static int __read_queue(struct msm_vidc_iface_q_info *qinfo, u8 *packet,
 		d_vpr_e("Queues have already been freed\n");
 		return -EINVAL;
 	}
+	*pb_tx_req_is_set = 0;
+	if (qinfo->q_array.mem_size < 2 * sizeof(u32) ||
+	    !IS_ALIGNED(qinfo->q_array.mem_size, sizeof(u32)) ||
+	    !IS_ALIGNED((unsigned long)qinfo->q_array.align_virtual_addr,
+			sizeof(u32)) ||
+	    check_add_overflow((unsigned long)qinfo->q_array.align_virtual_addr,
+			(unsigned long)qinfo->q_array.mem_size, &queue_end)) {
+		d_vpr_e("Invalid queue memory span\n");
+		return -EINVAL;
+	}
+	queue_size_in_words = qinfo->q_array.mem_size / sizeof(u32);
 
 	/*
 	 * Memory barrier to make sure data is valid before
@@ -899,6 +913,11 @@ static int __read_queue(struct msm_vidc_iface_q_info *qinfo, u8 *packet,
 		d_vpr_e("Queue memory is not allocated\n");
 		return -ENOMEM;
 	}
+	if (!IS_ALIGNED((unsigned long)queue, __alignof__(*queue)) ||
+	    READ_ONCE(queue->qhdr_q_size) != queue_size_in_words) {
+		d_vpr_e("Invalid queue header size or alignment\n");
+		return -EINVAL;
+	}
 
 	/*
 	 * Do not set receive request for debug queue, if set,
@@ -908,82 +927,94 @@ static int __read_queue(struct msm_vidc_iface_q_info *qinfo, u8 *packet,
 	 * is being emptied out for every interrupt from Venus.
 	 * Venus will anyway generates interrupt if it is full.
 	 */
-	if (queue->qhdr_type & HFI_Q_ID_CTRL_TO_HOST_MSG_Q)
+	if (READ_ONCE(queue->qhdr_type) & HFI_Q_ID_CTRL_TO_HOST_MSG_Q)
 		receive_request = 1;
 
-	read_idx = queue->qhdr_read_idx;
-	write_idx = queue->qhdr_write_idx;
+	read_idx = READ_ONCE(queue->qhdr_read_idx);
+	write_idx = READ_ONCE(queue->qhdr_write_idx);
+	if (read_idx >= queue_size_in_words || write_idx >= queue_size_in_words) {
+		d_vpr_e("Invalid queue indices: read %#x write %#x\n",
+			read_idx, write_idx);
+		return -EINVAL;
+	}
 
 	if (read_idx == write_idx) {
-		queue->qhdr_rx_req = receive_request;
-		/*
-		 * mb() to ensure qhdr is updated in main memory
-		 * so that venus reads the updated header values
-		 */
-		mb();
-		*pb_tx_req_is_set = 0;
 		d_vpr_l(
 			"%s queue is empty, rx_req = %u, tx_req = %u, read_idx = %u\n",
 			receive_request ? "message" : "debug",
 			queue->qhdr_rx_req, queue->qhdr_tx_req,
 			queue->qhdr_read_idx);
-		return -ENODATA;
-	}
-
-	read_ptr = (u32 *)((qinfo->q_array.align_virtual_addr) +
-				(read_idx << 2));
-	if (read_ptr < (u32 *)qinfo->q_array.align_virtual_addr ||
-	    read_ptr > (u32 *)(qinfo->q_array.align_virtual_addr +
-	    qinfo->q_array.mem_size - sizeof(*read_ptr))) {
-		d_vpr_e("Invalid read index\n");
-		return -ENODATA;
-	}
-
-	packet_size_in_words = (*read_ptr) >> 2;
-	if (!packet_size_in_words) {
-		d_vpr_e("Zero packet size\n");
-		return -ENODATA;
-	}
-
-	new_read_idx = read_idx + packet_size_in_words;
-	if (((packet_size_in_words << 2) <= VIDC_IFACEQ_VAR_HUGE_PKT_SIZE) &&
-		read_idx <= (qinfo->q_array.mem_size >> 2)) {
-		if (new_read_idx < (qinfo->q_array.mem_size >> 2)) {
-			memcpy(packet, read_ptr,
-					packet_size_in_words << 2);
-		} else {
-			new_read_idx -= (qinfo->q_array.mem_size >> 2);
-			memcpy(packet, read_ptr,
-			(packet_size_in_words - new_read_idx) << 2);
-			memcpy(packet + ((packet_size_in_words -
-					new_read_idx) << 2),
-					(u8 *)qinfo->q_array.align_virtual_addr,
-					new_read_idx << 2);
-		}
-	} else {
-		d_vpr_e("BAD packet received, read_idx: %#x, pkt_size: %d\n",
-			read_idx, packet_size_in_words << 2);
-		d_vpr_e("Dropping this packet\n");
-		new_read_idx = write_idx;
 		rc = -ENODATA;
+		goto read_error;
 	}
 
-	queue->qhdr_rx_req = receive_request;
+	available_words = write_idx >= read_idx ? write_idx - read_idx :
+		queue_size_in_words - read_idx + write_idx;
+	/* Order payload reads after the producer's published write index. */
+	rmb();
+	read_ptr = (u32 *)(qinfo->q_array.align_virtual_addr +
+			read_idx * sizeof(u32));
+	packet_bytes = READ_ONCE(*read_ptr);
+	if (!packet_bytes) {
+		rc = -ENODATA;
+		goto read_error;
+	}
+	if (packet_bytes < VIDC_IFACEQ_MIN_PKT_SIZE ||
+	    !IS_ALIGNED(packet_bytes, sizeof(u32))) {
+		d_vpr_e("Invalid packet size %#x\n", packet_bytes);
+		rc = -EBADMSG;
+		goto read_error;
+	}
+	packet_size_in_words = packet_bytes / sizeof(u32);
+	if (packet_size_in_words >= queue_size_in_words ||
+	    packet_bytes > VIDC_IFACEQ_VAR_HUGE_PKT_SIZE) {
+		d_vpr_e("Packet size %#x exceeds queue/protocol span\n", packet_bytes);
+		rc = -EMSGSIZE;
+		goto read_error;
+	}
+	/* The producer must publish the complete record before it is consumed. */
+	if (packet_size_in_words > available_words) {
+		rc = -ENODATA;
+		goto read_error;
+	}
+	if (packet_bytes > packet_size) {
+		d_vpr_e("Packet size %#x exceeds destination %#x\n",
+			packet_bytes, packet_size);
+		rc = -EMSGSIZE;
+		goto read_error;
+	}
 
-	queue->qhdr_read_idx = new_read_idx;
+	tail_bytes = min(packet_bytes,
+		(queue_size_in_words - read_idx) * (u32)sizeof(u32));
+	memcpy(packet, read_ptr, tail_bytes);
+	if (packet_bytes > tail_bytes)
+		memcpy(packet + tail_bytes, qinfo->q_array.align_virtual_addr,
+			packet_bytes - tail_bytes);
+	new_read_idx = read_idx >= queue_size_in_words - packet_size_in_words ?
+		read_idx - (queue_size_in_words - packet_size_in_words) :
+		read_idx + packet_size_in_words;
+
+	WRITE_ONCE(queue->qhdr_rx_req, receive_request);
+	WRITE_ONCE(queue->qhdr_read_idx, new_read_idx);
 	/*
 	 * mb() to ensure qhdr is updated in main memory
 	 * so that venus reads the updated header values
 	 */
 	mb();
 
-	*pb_tx_req_is_set = (queue->qhdr_tx_req == 1) ? 1 : 0;
+	*pb_tx_req_is_set = (READ_ONCE(queue->qhdr_tx_req) == 1) ? 1 : 0;
 
 	if ((msm_vidc_debug & VIDC_PKT) &&
 		!(queue->qhdr_type & HFI_Q_ID_CTRL_TO_HOST_DEBUG_Q)) {
 		__dump_packet(packet, __func__, qinfo);
 	}
 
+	return 0;
+
+read_error:
+	/* Do not advance read_idx or expose an uncopied/incomplete packet. */
+	WRITE_ONCE(queue->qhdr_rx_req, receive_request);
+	mb();
 	return rc;
 }
 
@@ -1074,7 +1105,7 @@ int __iface_msgq_read(struct msm_vidc_core *core, void *pkt)
 	int rc = 0;
 	struct msm_vidc_iface_q_info *q_info;
 
-	if (!pkt) {
+	if (!core || !pkt) {
 		d_vpr_e("%s: invalid params\n", __func__);
 		return -EINVAL;
 	}
@@ -1092,7 +1123,8 @@ int __iface_msgq_read(struct msm_vidc_core *core, void *pkt)
 		goto read_error_null;
 	}
 
-	if (!__read_queue(q_info, (u8 *)pkt, &tx_req_is_set)) {
+	rc = __read_queue(q_info, (u8 *)pkt, core->packet_size, &tx_req_is_set);
+	if (!rc) {
 		if (tx_req_is_set) {
 			//call_venus_op(core, raise_interrupt, core);
 			d_vpr_e("%s: queue is full\n", __func__);
@@ -1100,21 +1132,20 @@ int __iface_msgq_read(struct msm_vidc_core *core, void *pkt)
 			goto read_error_null;
 		}
 		rc = 0;
-	} else {
-		rc = -ENODATA;
 	}
 
 read_error_null:
 	return rc;
 }
 
-int __iface_dbgq_read(struct msm_vidc_core *core, void *pkt)
+static int __iface_dbgq_read_size(struct msm_vidc_core *core, void *pkt,
+		u32 packet_size)
 {
 	u32 tx_req_is_set = 0;
 	int rc = 0;
 	struct msm_vidc_iface_q_info *q_info;
 
-	if (!pkt) {
+	if (!core || !pkt) {
 		d_vpr_e("%s: invalid params\n", __func__);
 		return -EINVAL;
 	}
@@ -1126,7 +1157,8 @@ int __iface_dbgq_read(struct msm_vidc_core *core, void *pkt)
 		goto dbg_error_null;
 	}
 
-	if (!__read_queue(q_info, (u8 *)pkt, &tx_req_is_set)) {
+	rc = __read_queue(q_info, (u8 *)pkt, packet_size, &tx_req_is_set);
+	if (!rc) {
 		if (tx_req_is_set) {
 			d_vpr_e("%s: queue is full\n", __func__);
 			//call_venus_op(core, raise_interrupt, core);
@@ -1134,12 +1166,17 @@ int __iface_dbgq_read(struct msm_vidc_core *core, void *pkt)
 			goto dbg_error_null;
 		}
 		rc = 0;
-	} else {
-		rc = -ENODATA;
 	}
 
 dbg_error_null:
 	return rc;
+}
+
+int __iface_dbgq_read(struct msm_vidc_core *core, void *pkt)
+{
+	if (!core)
+		return -EINVAL;
+	return __iface_dbgq_read_size(core, pkt, core->packet_size);
 }
 
 static void __flush_debug_queue(struct msm_vidc_core *core,
@@ -1171,10 +1208,10 @@ static void __flush_debug_queue(struct msm_vidc_core *core,
 		log_level |= FW_PRINTK;
 	}
 
-	while (!__iface_dbgq_read(core, packet)) {
+	while (!__iface_dbgq_read_size(core, packet, packet_size)) {
 		pkt = (struct hfi_debug_header *) packet;
 
-		if (pkt->size < sizeof(struct hfi_debug_header)) {
+		if (pkt->size <= sizeof(struct hfi_debug_header)) {
 			d_vpr_e("%s: invalid pkt size %d\n",
 				__func__, pkt->size);
 			continue;
@@ -1579,12 +1616,17 @@ static int __handle_reset_clk(struct msm_vidc_core *core,
 			int reset_index, enum reset_state state)
 {
 	int rc = 0;
-	struct msm_vidc_dt *dt = core->dt;
 	struct reset_control *rst;
-	struct reset_set *rst_set = &dt->reset_set;
+	struct reset_set *rst_set;
+
+	if (!core || !core->pdev || !core->dt)
+		return -EINVAL;
+	rst_set = &core->dt->reset_set;
 
 	if (!rst_set->reset_tbl)
-		return 0;
+		return rst_set->count ? -EINVAL : 0;
+	if (reset_index < 0 || (u32)reset_index >= rst_set->count)
+		return -EINVAL;
 
 	rst = rst_set->reset_tbl[reset_index].rst;
 	d_vpr_h("reset_clk: name %s reset_state %d rst %pK\n",
@@ -1592,49 +1634,43 @@ static int __handle_reset_clk(struct msm_vidc_core *core,
 
 	switch (state) {
 	case INIT:
-		if (rst)
-			goto skip_reset_init;
+		if (!IS_ERR_OR_NULL(rst))
+			return 0;
+		rst_set->reset_tbl[reset_index].rst = NULL;
 
 		rst = devm_reset_control_get(&core->pdev->dev,
 				rst_set->reset_tbl[reset_index].name);
 		if (IS_ERR(rst))
-			rc = PTR_ERR(rst);
-
+			return PTR_ERR(rst);
+		if (!rst)
+			return -ENODEV;
 		rst_set->reset_tbl[reset_index].rst = rst;
 		break;
 	case ASSERT:
-		if (!rst) {
-			rc = PTR_ERR(rst);
-			goto failed_to_reset;
-		}
+		if (IS_ERR_OR_NULL(rst))
+			return rst ? PTR_ERR(rst) : -ENODEV;
 
 		rc = reset_control_assert(rst);
 		break;
 	case DEASSERT:
-		if (!rst) {
-			rc = PTR_ERR(rst);
-			goto failed_to_reset;
-		}
+		if (IS_ERR_OR_NULL(rst))
+			return rst ? PTR_ERR(rst) : -ENODEV;
 		rc = reset_control_deassert(rst);
 		break;
 	default:
 		d_vpr_e("%s: invalid reset request\n", __func__);
-		if (rc)
-			goto failed_to_reset;
+		return -EINVAL;
 	}
 
-	return 0;
-
-skip_reset_init:
-failed_to_reset:
 	return rc;
 }
 
 int __reset_ahb2axi_bridge(struct msm_vidc_core *core)
 {
-	int rc, i;
+	int rc;
+	u32 i;
 
-	if (!core) {
+	if (!core || !core->dt) {
 		d_vpr_e("%s: invalid params\n", __func__);
 		return -EINVAL;
 	}
@@ -1823,25 +1859,27 @@ err_subcache_get:
 
 static int __init_resources(struct msm_vidc_core *core)
 {
-	int i, rc = 0;
+	int rc = 0;
+	u32 i;
+
+	if (!core || !core->dt)
+		return -EINVAL;
 
 	rc = __init_regulators(core);
 	if (rc) {
 		d_vpr_e("Failed to get all regulators\n");
-		return -ENODEV;
+		return rc;
 	}
 
 	rc = __init_clocks(core);
 	if (rc) {
 		d_vpr_e("Failed to init clocks\n");
-		rc = -ENODEV;
 		goto err_init_clocks;
 	}
 
 	rc = __register_mmrm(core);
 	if (rc) {
 		d_vpr_e("Failed to register mmrm\n");
-		rc = -ENODEV;
 		goto err_init_mmrm;
 	}
 
@@ -1849,7 +1887,6 @@ static int __init_resources(struct msm_vidc_core *core)
 		rc = __handle_reset_clk(core, i, INIT);
 		if (rc) {
 			d_vpr_e("Failed to init reset clocks\n");
-			rc = -ENODEV;
 			goto err_init_reset_clk;
 		}
 	}
@@ -1861,11 +1898,16 @@ static int __init_resources(struct msm_vidc_core *core)
 	}
 
 	rc = __init_subcaches(core);
-	if (rc)
+	if (rc) {
 		d_vpr_e("Failed to init subcaches: %d\n", rc);
+		goto err_init_subcaches;
+	}
 
 	return rc;
 
+err_init_subcaches:
+	/* Failed helpers release their own partial stage; unwind earlier stages. */
+	__deinit_bus(core);
 err_init_reset_clk:
 err_init_bus:
 	__deregister_mmrm(core);
@@ -1878,6 +1920,9 @@ err_init_clocks:
 
 static void __deinit_resources(struct msm_vidc_core *core)
 {
+	if (!core || !core->dt)
+		return;
+	/* Non-NULL acquired handles, not the firmware cookie, own these refs. */
 	__deinit_subcaches(core);
 	__deinit_bus(core);
 	__deregister_mmrm(core);
@@ -2267,10 +2312,14 @@ void venus_hfi_interface_queues_deinit(struct msm_vidc_core *core)
 
 	d_vpr_h("%s()\n", __func__);
 
-	msm_vidc_memory_unmap(core, &core->iface_q_table.map);
-	msm_vidc_memory_free(core, &core->iface_q_table.alloc);
-	msm_vidc_memory_unmap(core, &core->sfr.map);
-	msm_vidc_memory_free(core, &core->sfr.alloc);
+	if (core->iface_q_table.map.refcount)
+		msm_vidc_memory_unmap(core, &core->iface_q_table.map);
+	if (core->iface_q_table.alloc.dmabuf)
+		msm_vidc_memory_free(core, &core->iface_q_table.alloc);
+	if (core->sfr.map.refcount)
+		msm_vidc_memory_unmap(core, &core->sfr.map);
+	if (core->sfr.alloc.dmabuf)
+		msm_vidc_memory_free(core, &core->sfr.alloc);
 
 	for (i = 0; i < VIDC_IFACEQ_NUMQ; i++) {
 		core->iface_queues[i].q_hdr = NULL;
@@ -2432,7 +2481,8 @@ int venus_hfi_interface_queues_init(struct msm_vidc_core *core)
 
 	return 0;
 fail_alloc_queue:
-	return -ENOMEM;
+	venus_hfi_interface_queues_deinit(core);
+	return rc;
 }
 
 static int __load_fw_to_memory(struct platform_device *pdev,
@@ -2460,9 +2510,10 @@ static int __load_fw_to_memory(struct platform_device *pdev,
 	scnprintf(firmware_name, ARRAY_SIZE(firmware_name), "%s.mbn", fw_name);
 
 	rc = of_property_read_u32(pdev->dev.of_node, "pas-id", &pas_id);
-	if (rc) {
+	if (rc || pas_id <= 0) {
 		d_vpr_e("%s: failed to read \"pas-id\". error %d\n",
 			__func__, rc);
+		rc = rc ?: -EINVAL;
 		goto exit;
 	}
 
@@ -2474,6 +2525,7 @@ static int __load_fw_to_memory(struct platform_device *pdev,
 	}
 
 	rc = of_address_to_resource(node, 0, &res);
+	of_node_put(node);
 	if (rc) {
 		d_vpr_e("%s: failed to read \"memory-region\", error %d\n",
 			__func__, rc);
@@ -2490,8 +2542,8 @@ static int __load_fw_to_memory(struct platform_device *pdev,
 	}
 
 	fw_size = qcom_mdt_get_size(firmware);
-	if (fw_size < 0 || res_size < (size_t)fw_size) {
-		rc = -EINVAL;
+	if (fw_size <= 0 || res_size < (size_t)fw_size) {
+		rc = fw_size < 0 ? fw_size : -EINVAL;
 		d_vpr_e("%s: out of bound fw image fw size: %ld, res_size: %lu",
 			__func__, fw_size, res_size);
 		goto exit;
@@ -2499,9 +2551,10 @@ static int __load_fw_to_memory(struct platform_device *pdev,
 
 	virt = memremap(phys, res_size, MEMREMAP_WC);
 	if (!virt) {
-		d_vpr_e("%s: failed to remap fw memory phys %pa[p]\n",
-				__func__, phys);
-		return -ENOMEM;
+		d_vpr_e("%s: failed to remap fw memory phys %pa\n",
+				__func__, &phys);
+		rc = -ENOMEM;
+		goto exit;
 	}
 
 	/* prevent system suspend during fw_load */
@@ -2541,6 +2594,9 @@ int __load_fw(struct msm_vidc_core *core)
 {
 	int rc = 0;
 
+	if (!core || !core->dt || !core->pdev)
+		return -EINVAL;
+
 	d_vpr_h("%s\n", __func__);
 	core->handoff_done = false;
 	core->hw_power_control = false;
@@ -2559,15 +2615,14 @@ int __load_fw(struct msm_vidc_core *core)
 	}
 
 	if (!core->dt->fw_cookie) {
-		core->dt->fw_cookie = __load_fw_to_memory(core->pdev,
-							core->dt->fw_name);
-		if (core->dt->fw_cookie <= 0) {
+		rc = __load_fw_to_memory(core->pdev, core->dt->fw_name);
+		if (rc <= 0) {
 			d_vpr_e("%s: firmware download failed %d\n",
-					__func__, core->dt->fw_cookie);
-			core->dt->fw_cookie = 0;
-			rc = -ENOMEM;
+						__func__, rc);
+			rc = rc ?: -EINVAL;
 			goto fail_load_fw;
 		}
+		core->dt->fw_cookie = rc;
 	}
 
 	rc = __protect_cp_mem(core);
@@ -2582,13 +2637,15 @@ int __load_fw(struct msm_vidc_core *core)
 	* (s/w triggered) to fast (HW triggered) unless the h/w vote is
 	* present.
 	*/
-	__hand_off_regulators(core);
+	rc = __hand_off_regulators(core);
+	if (rc)
+		goto fail_protect_mem;
 	trace_msm_v4l2_vidc_fw_load("END");
 
 	/* configure interface_queues memory to firmware */
 	rc = call_venus_op(core, setup_ucregion_memmap, core);
 	if (rc) {
-		d_vpr_e("%s: failed to setup ucregion\n");
+		d_vpr_e("%s: failed to setup ucregion\n", __func__);
 		goto fail_setup_ucregion;
 	}
 
@@ -2611,13 +2668,15 @@ void __unload_fw(struct msm_vidc_core *core)
 {
 	int rc = 0;
 
-	if (!core->dt->fw_cookie)
+	if (!core || !core->dt)
 		return;
 
 	cancel_delayed_work(&core->pm_work);
-	rc = qcom_scm_pas_shutdown(core->dt->fw_cookie);
-	if (rc)
-		d_vpr_e("Firmware unload failed rc=%d\n", rc);
+	if (core->dt->fw_cookie) {
+		rc = qcom_scm_pas_shutdown(core->dt->fw_cookie);
+		if (rc)
+			d_vpr_e("Firmware unload failed rc=%d\n", rc);
+	}
 
 	core->dt->fw_cookie = 0;
 

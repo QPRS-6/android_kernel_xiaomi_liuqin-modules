@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# The provider is external: never change the frozen Image's Kconfig.
+obj-m += qcom_ipc_lite.o
+obj-m += synx-driver.o
+synx-driver-y := synx.o synx_util.o synx_debugfs.o
+ccflags-y += -I$(src) -I$(src)/include
+ccflags-y += -DCONFIG_MSM_GLOBAL_SYNX_MODULE=1 -Werror

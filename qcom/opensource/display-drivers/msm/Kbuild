@@ -60,6 +60,7 @@ LINUX_INC +=	-I$(DISPLAY_ROOT) \
 	-I$(DISPLAY_ROOT)/msm \
 	-I$(DISPLAY_ROOT)/msm/dp \
 	-I$(DISPLAY_ROOT)/msm/dsi \
+	-I$(DISPLAY_ROOT)/msm/mi_disp \
 	-I$(DISPLAY_ROOT)/msm/sde \
 	-I$(DISPLAY_ROOT)/include/uapi/display \
 
@@ -233,8 +234,12 @@ msm_drm-$(CONFIG_DRM_MSM_DSI) += dsi/dsi_phy.o \
 				 dsi/dsi_drm.o \
 				 dsi/dsi_display.o \
 				 dsi/dsi_panel.o \
+				 dsi/dsi_backlight_liuqin.o \
 				 dsi/dsi_panel_mi.o \
 				 dsi/dsi_display_mi.o \
+	dsi/dsi_display_clone.o \
+	mi_disp/mi_disp_feature.o \
+	mi_disp/mi_disp_ioctl.o \
 				 dsi/dsi_clk_manager.o \
 				 dsi/dsi_display_test.o
 

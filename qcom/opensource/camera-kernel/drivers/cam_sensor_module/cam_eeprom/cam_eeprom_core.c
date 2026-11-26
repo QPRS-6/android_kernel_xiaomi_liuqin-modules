@@ -13,6 +13,7 @@
 #include "cam_debug_util.h"
 #include "cam_common_util.h"
 #include "cam_packet_util.h"
+#include <linux/delay.h>
 
 #define MAX_READ_SIZE  0x7FFFF
 
@@ -440,6 +441,7 @@ static int32_t cam_eeprom_parse_memory_map(
 		(struct common_header *)cmd_buf;
 	uint16_t                           cmd_length_in_bytes = 0;
 	struct cam_cmd_i2c_random_wr      *i2c_random_wr = NULL;
+	const struct i2c_random_wr_payload *payload = NULL;
 	struct cam_cmd_i2c_continuous_rd  *i2c_cont_rd = NULL;
 	struct cam_cmd_conditional_wait   *i2c_poll = NULL;
 	struct cam_cmd_unconditional_wait *i2c_uncond_wait = NULL;
@@ -481,14 +483,15 @@ static int32_t cam_eeprom_parse_memory_map(
 			CAM_ERR(CAM_EEPROM, "Not enough buffer remaining");
 			return -EINVAL;
 		}
+		payload = (const void *)i2c_random_wr->random_wr_payload;
 		for (cnt = 0; cnt < (payload_count);
 			cnt++) {
 			map[*num_map + cnt].page.addr =
-				i2c_random_wr->random_wr_payload[cnt].reg_addr;
+				payload[cnt].reg_addr;
 			map[*num_map + cnt].page.addr_type =
 				i2c_random_wr->header.addr_type;
 			map[*num_map + cnt].page.data =
-				i2c_random_wr->random_wr_payload[cnt].reg_data;
+				payload[cnt].reg_data;
 			map[*num_map + cnt].page.data_type =
 				i2c_random_wr->header.data_type;
 			map[*num_map + cnt].page.valid_size = 1;

@@ -138,6 +138,17 @@ static const struct regmap_irq wcd938x_irqs[WCD938X_NUM_IRQS] = {
 	REGMAP_IRQ_REG(WCD938X_IRQ_HPHR_SURGE_DET_INT, 2, 0x08),
 };
 
+/* Keep the vendor force-write semantics across 6.6 mask syncs. */
+static int wcd938x_irq_mask_sync(int index, unsigned int mask_buf_def,
+			       unsigned int mask_buf, void *data)
+{
+	struct wcd938x_priv *wcd938x = data;
+
+	return regmap_write_bits(wcd938x->regmap,
+				 WCD938X_DIGITAL_INTR_MASK_0 + index,
+				 mask_buf_def, mask_buf);
+}
+
 static struct regmap_irq_chip wcd938x_regmap_irq_chip = {
 	.name = "wcd938x",
 	.irqs = wcd938x_irqs,
@@ -145,10 +156,9 @@ static struct regmap_irq_chip wcd938x_regmap_irq_chip = {
 	.num_regs = 3,
 	.status_base = WCD938X_DIGITAL_INTR_STATUS_0,
 	.mask_base = WCD938X_DIGITAL_INTR_MASK_0,
-	.type_base = WCD938X_DIGITAL_INTR_LEVEL_0,
 	.ack_base = WCD938X_DIGITAL_INTR_CLEAR_0,
 	.use_ack = 1,
-	.mask_writeonly = 1,
+	.handle_mask_sync = wcd938x_irq_mask_sync,
 	.runtime_pm = false,
 	.handle_post_irq = wcd938x_handle_post_irq,
 	.irq_drv_data = NULL,
@@ -1464,6 +1474,7 @@ static int wcd938x_codec_enable_dmic(struct snd_soc_dapm_widget *w,
 		break;
 	case 2:
 		dmic2_left_en = WCD938X_DIGITAL_CDC_DMIC2_CTL;
+		fallthrough;
 	case 3:
 		dmic_clk_cnt = &(wcd938x->dmic_2_3_clk_cnt);
 		dmic_clk_reg = WCD938X_DIGITAL_CDC_DMIC_RATE_1_2;
@@ -2804,9 +2815,9 @@ static int wcd938x_get_compander(struct snd_kcontrol *kcontrol,
 				snd_soc_kcontrol_component(kcontrol);
 	struct wcd938x_priv *wcd938x = snd_soc_component_get_drvdata(component);
 	bool hphr;
-	struct soc_multi_mixer_control *mc;
+	struct soc_mixer_control *mc;
 
-	mc = (struct soc_multi_mixer_control *)(kcontrol->private_value);
+	mc = (struct soc_mixer_control *)(kcontrol->private_value);
 	hphr = mc->shift;
 
 	ucontrol->value.integer.value[0] = hphr ? wcd938x->comp2_enable :
@@ -2822,9 +2833,9 @@ static int wcd938x_set_compander(struct snd_kcontrol *kcontrol,
 	struct wcd938x_priv *wcd938x = snd_soc_component_get_drvdata(component);
 	int value = ucontrol->value.integer.value[0];
 	bool hphr;
-	struct soc_multi_mixer_control *mc;
+	struct soc_mixer_control *mc;
 
-	mc = (struct soc_multi_mixer_control *)(kcontrol->private_value);
+	mc = (struct soc_mixer_control *)(kcontrol->private_value);
 	hphr = mc->shift;
 	if (hphr)
 		wcd938x->comp2_enable = value;
@@ -3015,7 +3026,7 @@ static int wcd938x_tx_master_ch_put(struct snd_kcontrol *kcontrol,
 		return -EINVAL;
 
 	dev_dbg(component->dev, "%s: slave_ch_idx: %d", __func__, slave_ch_idx);
-	dev_dbg(component->dev, "%s: ucontrol->value.enumerated.item[0] = %ld\n",
+	dev_dbg(component->dev, "%s: ucontrol->value.enumerated.item[0] = %u\n",
 			__func__, ucontrol->value.enumerated.item[0]);
 
 	idx = ucontrol->value.enumerated.item[0];
@@ -4107,7 +4118,7 @@ static int wcd938x_soc_codec_probe(struct snd_soc_component *component)
 			dev_err(component->dev,
 				"%s: Failed to register notifier %d\n",
 				__func__, ret);
-			return ret;
+			goto err_hwdep;
 		}
 	}
 /* register codec hardware */
@@ -4118,6 +4129,7 @@ static int wcd938x_soc_codec_probe(struct snd_soc_component *component)
 	return ret;
 
 err_hwdep:
+	wcd938x_mbhc_deinit(component);
 	wcd938x->fw_data = NULL;
 
 err:
@@ -4137,6 +4149,7 @@ static void wcd938x_soc_codec_remove(struct snd_soc_component *component)
 		wcd938x->register_notifier(wcd938x->handle,
 						&wcd938x->nblock,
 						false);
+	wcd938x_mbhc_deinit(component);
 }
 
 static int wcd938x_soc_codec_suspend(struct snd_soc_component *component)
@@ -4426,16 +4439,20 @@ static int wcd938x_bind(struct device *dev)
 
 	wcd938x->regmap = devm_regmap_init_swr(wcd938x->tx_swr_dev,
 					       &wcd938x_regmap_config);
-	if (!wcd938x->regmap) {
+	if (IS_ERR(wcd938x->regmap)) {
+		ret = PTR_ERR(wcd938x->regmap);
 		dev_err(dev, "%s: Regmap init failed\n",
 				__func__);
 		goto err;
 	}
 
-	/* Set all interupts as edge triggered */
-	for (i = 0; i < wcd938x_regmap_irq_chip.num_regs; i++)
-		regmap_write(wcd938x->regmap,
-			     (WCD938X_DIGITAL_INTR_LEVEL_0 + i), 0);
+	/* Types are fixed here, not by the old unused type_base field. */
+	for (i = 0; i < wcd938x_regmap_irq_chip.num_regs; i++) {
+		ret = regmap_write(wcd938x->regmap,
+				   WCD938X_DIGITAL_INTR_LEVEL_0 + i, 0);
+		if (ret)
+			goto err;
+	}
 
 	wcd938x_regmap_irq_chip.irq_drv_data = wcd938x;
 	wcd938x->irq_info.wcd_regmap_irq_chip = &wcd938x_regmap_irq_chip;

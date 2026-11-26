@@ -150,23 +150,28 @@ static int wsa881x_pm_notify(struct notifier_block *nb,
 int wsa881x_init_thermal(struct wsa881x_tz_priv *tz_pdata)
 {
 	struct thermal_zone_device *tz_dev;
+	int ret;
 
 	if (tz_pdata == NULL) {
 		pr_err("%s: thermal pdata is NULL\n", __func__);
 		return -EINVAL;
 	}
 	/* Register with the thermal zone */
-	tz_dev = thermal_zone_device_register(tz_pdata->name,
-				0, 0, tz_pdata,
-				&wsa881x_thermal_ops, NULL, 0, 0);
+	tz_dev = thermal_tripless_zone_device_register(tz_pdata->name,
+				tz_pdata, &wsa881x_thermal_ops, NULL);
 	if (IS_ERR(tz_dev)) {
 		pr_err("%s: thermal device register failed.\n", __func__);
-		return -EINVAL;
+		return PTR_ERR(tz_dev);
 	}
 	tz_pdata->tz_dev = tz_dev;
 	tz_pdata->pm_nb.notifier_call = wsa881x_pm_notify;
-	register_pm_notifier(&tz_pdata->pm_nb);
 	atomic_set(&tz_pdata->is_suspend_spk, 0);
+	ret = register_pm_notifier(&tz_pdata->pm_nb);
+	if (ret) {
+		thermal_zone_device_unregister(tz_dev);
+		tz_pdata->tz_dev = NULL;
+		return ret;
+	}
 
 	return 0;
 }

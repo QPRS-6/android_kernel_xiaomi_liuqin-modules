@@ -228,7 +228,7 @@ struct gpr_hdr {
 
 struct gpr_pkt {
        struct gpr_hdr hdr;
-       uint8_t payload[0];
+       uint8_t payload[];
 };
 
 #define GPR_IBASIC_RSP_RESULT 0x02001005
@@ -245,6 +245,7 @@ struct gpr_device {
 	char name[GPR_NAME_SIZE];
 	spinlock_t	lock;
 	struct list_head node;
+	bool callback_ready;
 };
 
 #define to_gpr_device(d) container_of(d, struct gpr_device, dev)

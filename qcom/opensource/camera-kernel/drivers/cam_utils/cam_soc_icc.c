@@ -13,7 +13,19 @@
  */
 struct cam_soc_bus_client_data {
 	struct icc_path *icc_data;
+	/* Keep a real consumer device for paths declared in CPAS child nodes. */
+	struct device icc_dev;
 };
+
+static void cam_soc_icc_device_release(struct device *dev)
+{
+	struct cam_soc_bus_client_data *data =
+		container_of(dev, struct cam_soc_bus_client_data, icc_dev);
+
+	of_node_put(dev->of_node);
+	put_device(dev->parent);
+	kfree(data);
+}
 
 int cam_soc_bus_client_update_request(void *client, unsigned int idx)
 {
@@ -80,14 +92,15 @@ int cam_soc_bus_client_register(struct platform_device *pdev,
 	struct cam_soc_bus_client_data *bus_client_data = NULL;
 	int rc = 0;
 
+	if (!pdev || !dev_node || !client || !common_data || !common_data->name)
+		return -EINVAL;
+	*client = NULL;
 	bus_client = kzalloc(sizeof(struct cam_soc_bus_client), GFP_KERNEL);
 	if (!bus_client) {
 		CAM_ERR(CAM_UTIL, "soc bus client is NULL");
 		rc = -ENOMEM;
 		goto end;
 	}
-
-	*client = bus_client;
 
 	bus_client_data = kzalloc(sizeof(struct cam_soc_bus_client_data),
 		GFP_KERNEL);
@@ -100,12 +113,19 @@ int cam_soc_bus_client_register(struct platform_device *pdev,
 
 	bus_client->client_data = bus_client_data;
 	bus_client->common_data = common_data;
-	bus_client_data->icc_data = icc_get(&pdev->dev,
-		bus_client->common_data->src_id,
-		bus_client->common_data->dst_id);
+	/* Do not rewrite the platform device's OF node to find a nested path. */
+	device_initialize(&bus_client_data->icc_dev);
+	bus_client_data->icc_dev.parent = get_device(&pdev->dev);
+	bus_client_data->icc_dev.of_node = of_node_get(dev_node);
+	bus_client_data->icc_dev.release = cam_soc_icc_device_release;
+	rc = dev_set_name(&bus_client_data->icc_dev, "%s-%s", dev_name(&pdev->dev), common_data->name);
+	if (rc)
+		goto error;
+	bus_client_data->icc_data = of_icc_get(&bus_client_data->icc_dev,
+		bus_client->common_data->name);
 	if (IS_ERR_OR_NULL(bus_client_data->icc_data)) {
 		CAM_ERR(CAM_UTIL, "failed in register bus client");
-		rc = -EINVAL;
+		rc = bus_client_data->icc_data ? PTR_ERR(bus_client_data->icc_data) : -ENODEV;
 		goto error;
 	}
 
@@ -120,12 +140,13 @@ int cam_soc_bus_client_register(struct platform_device *pdev,
 		bus_client->common_data->name, bus_client->common_data->src_id,
 		bus_client->common_data->dst_id);
 
+	*client = bus_client;
 	return 0;
 
 fail_unregister_client:
 	icc_put(bus_client_data->icc_data);
 error:
-	kfree(bus_client_data);
+	put_device(&bus_client_data->icc_dev);
 	bus_client->client_data = NULL;
 	kfree(bus_client);
 	*client = NULL;
@@ -142,7 +163,7 @@ void cam_soc_bus_client_unregister(void **client)
 		(struct cam_soc_bus_client_data *) bus_client->client_data;
 
 	icc_put(bus_client_data->icc_data);
-	kfree(bus_client_data);
+	put_device(&bus_client_data->icc_dev);
 	bus_client->client_data = NULL;
 	kfree(bus_client);
 	*client = NULL;

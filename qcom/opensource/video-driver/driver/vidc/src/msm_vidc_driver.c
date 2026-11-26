@@ -2333,24 +2333,66 @@ int msm_vidc_num_buffers(struct msm_vidc_inst *inst,
 	return count;
 }
 
+static struct dma_buf *msm_vidc_get_pinned_dmabuf(struct msm_vidc_inst *inst,
+	struct dma_buf *dmabuf)
+{
+	struct msm_memory_dmabuf *buf;
+
+	if (!inst || IS_ERR_OR_NULL(dmabuf))
+		return NULL;
+
+	/* Share the tracker's strong reference, never resolve the queued fd. */
+	list_for_each_entry(buf, &inst->dmabuf_tracker, list) {
+		if (buf->dmabuf == dmabuf) {
+			if (buf->refcount == U32_MAX)
+				return NULL;
+			buf->refcount++;
+			return dmabuf;
+		}
+	}
+
+	buf = msm_memory_alloc(inst, MSM_MEM_POOL_DMABUF);
+	if (!buf)
+		return NULL;
+
+	get_dma_buf(dmabuf);
+	buf->dmabuf = dmabuf;
+	buf->refcount = 1;
+	INIT_LIST_HEAD(&buf->list);
+	list_add_tail(&buf->list, &inst->dmabuf_tracker);
+
+	return dmabuf;
+}
+
 static int vb2_buffer_to_driver(struct vb2_buffer *vb2,
 	struct msm_vidc_buffer *buf)
 {
 	int rc = 0;
+	struct vb2_plane *plane;
 
 	if (!vb2 || !buf) {
 		d_vpr_e("%s: invalid params\n", __func__);
 		return -EINVAL;
 	}
 
+	/* All four queues advertise one contiguous DMABUF plane. */
+	if (vb2->memory != VB2_MEMORY_DMABUF || vb2->num_planes != 1)
+		return -EINVAL;
+	plane = &vb2->planes[0];
+	if (IS_ERR_OR_NULL(plane->dbuf) || !plane->length ||
+		plane->length > plane->dbuf->size ||
+		plane->bytesused > plane->length ||
+		plane->data_offset > plane->bytesused)
+		return -EINVAL;
+
 	buf->type = v4l2_type_to_driver(vb2->type, __func__);
 	if (!buf->type)
 		return -EINVAL;
 	buf->index = vb2->index;
-	buf->fd = vb2->planes[0].m.fd;
-	buf->data_offset = vb2->planes[0].data_offset;
-	buf->data_size = vb2->planes[0].bytesused - vb2->planes[0].data_offset;
-	buf->buffer_size = vb2->planes[0].length;
+	buf->fd = plane->m.fd; /* Diagnostic only; VB2 already owns the import. */
+	buf->data_offset = plane->data_offset;
+	buf->data_size = plane->bytesused - plane->data_offset;
+	buf->buffer_size = plane->length;
 	buf->timestamp = vb2->timestamp;
 
 	return rc;
@@ -2693,7 +2735,7 @@ int msm_vidc_ts_reorder_get_first_timestamp(struct msm_vidc_inst *inst, u64 *tim
 
 	/* check if list empty */
 	if (list_empty(&inst->ts_reorder.list)) {
-		i_vpr_e(inst, "%s: list empty. ts %lld\n", __func__, timestamp);
+		i_vpr_e(inst, "%s: timestamp list empty\n", __func__);
 		return -EINVAL;
 	}
 
@@ -2758,7 +2800,7 @@ int msm_vidc_put_delayed_unmap(struct msm_vidc_inst *inst, struct msm_vidc_map *
 	}
 
 	if (!map->skip_delayed_unmap) {
-		i_vpr_e(inst, "%s: no delayed unmap, addr %#x\n",
+		i_vpr_e(inst, "%s: no delayed unmap, addr %#llx\n",
 			__func__, map->device_addr);
 		return -EINVAL;
 	}
@@ -2808,7 +2850,7 @@ int msm_vidc_unmap_driver_buf(struct msm_vidc_inst *inst,
 	struct msm_vidc_map *map = NULL;
 	bool found = false;
 
-	if (!inst || !buf) {
+	if (!inst || !inst->core || !buf) {
 		d_vpr_e("%s: invalid params\n", __func__);
 		return -EINVAL;
 	}
@@ -2832,7 +2874,7 @@ int msm_vidc_unmap_driver_buf(struct msm_vidc_inst *inst,
 	rc = msm_vidc_memory_unmap(inst->core, map);
 	if (rc) {
 		print_vidc_buffer(VIDC_ERR, "err ", "unmap failed", inst, buf);
-		return -EINVAL;
+		return rc;
 	}
 
 	/* finally delete if refcount is zero */
@@ -2854,7 +2896,7 @@ int msm_vidc_map_driver_buf(struct msm_vidc_inst *inst,
 	struct msm_vidc_map *map;
 	bool found = false;
 
-	if (!inst || !buf || !inst->core) {
+	if (!inst || !buf || !inst->core || IS_ERR_OR_NULL(buf->dmabuf)) {
 		d_vpr_e("%s: invalid params\n", __func__);
 		return -EINVAL;
 	}
@@ -2883,42 +2925,78 @@ int msm_vidc_map_driver_buf(struct msm_vidc_inst *inst,
 		}
 		INIT_LIST_HEAD(&map->list);
 		map->type = buf->type;
-		map->dmabuf = msm_vidc_memory_get_dmabuf(inst, buf->fd);
-		if (!map->dmabuf)
-			return -EINVAL;
+		map->dmabuf = msm_vidc_get_pinned_dmabuf(inst, buf->dmabuf);
+		if (!map->dmabuf) {
+			rc = -ENOMEM;
+			goto error_map;
+		}
 		map->region = call_platform_op(core, buffer_region, inst,
 			buf->type, __func__);
 		/* delayed unmap feature needed for decoder output buffers */
 		if (is_decode_session(inst) && is_output_buffer(buf->type)) {
 			rc = msm_vidc_get_delayed_unmap(inst, map);
-			if (rc) {
-				msm_vidc_memory_put_dmabuf(inst, map->dmabuf);
-				msm_memory_free(inst, map);
-				return rc;
-			}
+			if (rc)
+				goto error_dmabuf;
 		}
-		list_add_tail(&map->list, &mappings->list);
 	}
 	rc = msm_vidc_memory_map(inst->core, map);
-	if (rc)
+	if (rc) {
+		if (!found) {
+			if (map->refcount) {
+				int unmap_rc = msm_vidc_memory_unmap(core, map);
+
+				if (unmap_rc) {
+					/* Keep rollback ownership reachable for teardown. */
+					list_add_tail(&map->list, &mappings->list);
+					return unmap_rc;
+				}
+			}
+			goto error_dmabuf;
+		}
 		return rc;
+	}
+	if (!found)
+		list_add_tail(&map->list, &mappings->list);
 
 	buf->device_addr = map->device_addr;
 
 	return 0;
+
+error_dmabuf:
+	msm_vidc_memory_put_dmabuf(inst, map->dmabuf);
+error_map:
+	msm_memory_free(inst, map);
+	return rc;
 }
 
 int msm_vidc_put_driver_buf(struct msm_vidc_inst *inst,
 	struct msm_vidc_buffer *buf)
 {
 	int rc = 0;
+	struct msm_vidc_buffers *buffers;
+	struct msm_vidc_buffer *entry;
+	bool found = false;
 
 	if (!inst || !buf) {
 		d_vpr_e("%s: invalid params\n", __func__);
 		return -EINVAL;
 	}
 
-	msm_vidc_unmap_driver_buf(inst, buf);
+	buffers = msm_vidc_get_buffers(inst, buf->type, __func__);
+	if (!buffers)
+		return -EINVAL;
+	list_for_each_entry(entry, &buffers->list, list) {
+		if (entry == buf) {
+			found = true;
+			break;
+		}
+	}
+	if (!found)
+		return -EINVAL;
+
+	rc = msm_vidc_unmap_driver_buf(inst, buf);
+	if (rc)
+		return rc;
 
 	msm_vidc_memory_put_dmabuf(inst, buf->dmabuf);
 
@@ -2956,13 +3034,12 @@ struct msm_vidc_buffer *msm_vidc_get_driver_buf(struct msm_vidc_inst *inst,
 		return NULL;
 	}
 	INIT_LIST_HEAD(&buf->list);
-	list_add_tail(&buf->list, &buffers->list);
 
 	rc = vb2_buffer_to_driver(vb2, buf);
 	if (rc)
 		goto error;
 
-	buf->dmabuf = msm_vidc_memory_get_dmabuf(inst, buf->fd);
+	buf->dmabuf = msm_vidc_get_pinned_dmabuf(inst, vb2->planes[0].dbuf);
 	if (!buf->dmabuf)
 		goto error;
 
@@ -2972,12 +3049,13 @@ struct msm_vidc_buffer *msm_vidc_get_driver_buf(struct msm_vidc_inst *inst,
 	rc = msm_vidc_map_driver_buf(inst, buf);
 	if (rc)
 		goto error;
+	list_add_tail(&buf->list, &buffers->list);
 
 	return buf;
 
 error:
-	msm_vidc_memory_put_dmabuf(inst, buf->dmabuf);
-	list_del(&buf->list);
+	if (buf->dmabuf)
+		msm_vidc_memory_put_dmabuf(inst, buf->dmabuf);
 	msm_memory_free(inst, buf);
 	return NULL;
 }
@@ -3551,11 +3629,13 @@ int msm_vidc_destroy_internal_buffer(struct msm_vidc_inst *inst,
 	struct msm_vidc_buffers *buffers;
 	struct msm_vidc_allocations *allocations;
 	struct msm_vidc_mappings *mappings;
-	struct msm_vidc_alloc *alloc, *alloc_dummy;
-	struct msm_vidc_map  *map, *map_dummy;
-	struct msm_vidc_buffer *buf, *dummy;
+	struct msm_vidc_alloc *alloc, *allocation_owner = NULL;
+	struct msm_vidc_map *map, *mapping_owner = NULL;
+	struct msm_vidc_buffer *buf;
+	bool found = false;
+	int rc;
 
-	if (!inst || !inst->core) {
+	if (!inst || !inst->core || !buffer) {
 		d_vpr_e("%s: invalid params\n", __func__);
 		return -EINVAL;
 	}
@@ -3566,7 +3646,7 @@ int msm_vidc_destroy_internal_buffer(struct msm_vidc_inst *inst,
 		return 0;
 	}
 
-	i_vpr_h(inst, "%s: destroy: type: %8s, size: %9u, device_addr %#x\n", __func__,
+	i_vpr_h(inst, "%s: destroy: type: %8s, size: %9u, device_addr %#llx\n", __func__,
 		buf_name(buffer->type), buffer->buffer_size, buffer->device_addr);
 
 	buffers = msm_vidc_get_buffers(inst, buffer->type, __func__);
@@ -3579,36 +3659,53 @@ int msm_vidc_destroy_internal_buffer(struct msm_vidc_inst *inst,
 	if (!mappings)
 		return -EINVAL;
 
-	list_for_each_entry_safe(map, map_dummy, &mappings->list, list) {
+	/* A matching DMA-BUF alone does not authorize freeing another record. */
+	list_for_each_entry(buf, &buffers->list, list) {
+		if (buf == buffer) {
+			found = true;
+			break;
+		}
+	}
+	if (!found || IS_ERR_OR_NULL(buffer->dmabuf))
+		return -EINVAL;
+
+	list_for_each_entry(map, &mappings->list, list) {
 		if (map->dmabuf == buffer->dmabuf) {
-			msm_vidc_memory_unmap(inst->core, map);
-			list_del(&map->list);
-			msm_memory_free(inst, map);
+			mapping_owner = map;
 			break;
 		}
 	}
 
-	list_for_each_entry_safe(alloc, alloc_dummy, &allocations->list, list) {
+	list_for_each_entry(alloc, &allocations->list, list) {
 		if (alloc->dmabuf == buffer->dmabuf) {
-			msm_vidc_memory_free(inst->core, alloc);
-			list_del(&alloc->list);
-			msm_memory_free(inst, alloc);
+			allocation_owner = alloc;
 			break;
 		}
 	}
+	if (!mapping_owner || !allocation_owner || !mapping_owner->refcount)
+		return -EINVAL;
+	if (mapping_owner->refcount != 1)
+		return -EBUSY;
 
-	list_for_each_entry_safe(buf, dummy, &buffers->list, list) {
-		if (buf->dmabuf == buffer->dmabuf) {
-			list_del(&buf->list);
-			msm_memory_free(inst, buf);
-			break;
-		}
+	rc = msm_vidc_memory_unmap(inst->core, mapping_owner);
+	if (rc)
+		return rc;
+	list_del(&mapping_owner->list);
+	msm_memory_free(inst, mapping_owner);
+
+	/* memory_free drops the allocation even if CPU-access teardown fails. */
+	rc = msm_vidc_memory_free(inst->core, allocation_owner);
+	list_del(&allocation_owner->list);
+	msm_memory_free(inst, allocation_owner);
+	list_del(&buffer->list);
+	msm_memory_free(inst, buffer);
+
+	if (list_empty(&buffers->list)) {
+		buffers->size = 0;
+		buffers->min_count = buffers->extra_count = buffers->actual_count = 0;
 	}
 
-	buffers->size = 0;
-	buffers->min_count = buffers->extra_count = buffers->actual_count = 0;
-
-	return 0;
+	return rc;
 }
 
 int msm_vidc_get_internal_buffers(struct msm_vidc_inst *inst,
@@ -3692,12 +3789,12 @@ int msm_vidc_create_internal_buffer(struct msm_vidc_inst *inst,
 	buffer->type = buffer_type;
 	buffer->index = index;
 	buffer->buffer_size = buffers->size;
-	list_add_tail(&buffer->list, &buffers->list);
 
 	alloc = msm_memory_alloc(inst, MSM_MEM_POOL_ALLOC);
 	if (!alloc) {
 		i_vpr_e(inst, "%s: alloc failed\n", __func__);
-		return -ENOMEM;
+		rc = -ENOMEM;
+		goto error_buffer;
 	}
 	INIT_LIST_HEAD(&alloc->list);
 	alloc->type = buffer_type;
@@ -3707,13 +3804,14 @@ int msm_vidc_create_internal_buffer(struct msm_vidc_inst *inst,
 	alloc->secure = is_secure_region(alloc->region);
 	rc = msm_vidc_memory_alloc(inst->core, alloc);
 	if (rc)
-		return -ENOMEM;
-	list_add_tail(&alloc->list, &allocations->list);
+		goto error_alloc;
+	buffer->dmabuf = alloc->dmabuf;
 
 	map = msm_memory_alloc(inst, MSM_MEM_POOL_MAP);
 	if (!map) {
 		i_vpr_e(inst, "%s: map alloc failed\n", __func__);
-		return -ENOMEM;
+		rc = -ENOMEM;
+		goto error_memory;
 	}
 	INIT_LIST_HEAD(&map->list);
 	map->type = alloc->type;
@@ -3721,15 +3819,26 @@ int msm_vidc_create_internal_buffer(struct msm_vidc_inst *inst,
 	map->dmabuf = alloc->dmabuf;
 	rc = msm_vidc_memory_map(inst->core, map);
 	if (rc)
-		return -ENOMEM;
-	list_add_tail(&map->list, &mappings->list);
+		goto error_map;
 
-	buffer->dmabuf = alloc->dmabuf;
 	buffer->device_addr = map->device_addr;
-	i_vpr_h(inst, "%s: create: type: %8s, size: %9u, device_addr %#x\n", __func__,
+	list_add_tail(&alloc->list, &allocations->list);
+	list_add_tail(&map->list, &mappings->list);
+	list_add_tail(&buffer->list, &buffers->list);
+	i_vpr_h(inst, "%s: create: type: %8s, size: %9u, device_addr %#llx\n", __func__,
 		buf_name(buffer_type), buffers->size, buffer->device_addr);
 
 	return 0;
+
+error_map:
+	msm_memory_free(inst, map);
+error_memory:
+	msm_vidc_memory_free(core, alloc);
+error_alloc:
+	msm_memory_free(inst, alloc);
+error_buffer:
+	msm_memory_free(inst, buffer);
+	return rc;
 }
 
 int msm_vidc_create_internal_buffers(struct msm_vidc_inst *inst,
@@ -3801,7 +3910,7 @@ int msm_vidc_queue_internal_buffers(struct msm_vidc_inst *inst,
 		/* mark queued */
 		buffer->attr |= MSM_VIDC_ATTR_QUEUED;
 
-		i_vpr_h(inst, "%s: queue: type: %8s, size: %9u, device_addr %#x\n", __func__,
+		i_vpr_h(inst, "%s: queue: type: %8s, size: %9u, device_addr %#llx\n", __func__,
 			buf_name(buffer->type), buffer->buffer_size, buffer->device_addr);
 	}
 
@@ -3882,7 +3991,7 @@ int msm_vidc_release_internal_buffers(struct msm_vidc_inst *inst,
 		/* mark pending release */
 		buffer->attr |= MSM_VIDC_ATTR_PENDING_RELEASE;
 
-		i_vpr_h(inst, "%s: release: type: %8s, size: %9u, device_addr %#x\n", __func__,
+		i_vpr_h(inst, "%s: release: type: %8s, size: %9u, device_addr %#llx\n", __func__,
 			buf_name(buffer->type), buffer->buffer_size, buffer->device_addr);
 	}
 
@@ -4760,6 +4869,8 @@ int msm_vidc_core_init(struct msm_vidc_core *core)
 		goto unlock;
 
 	msm_vidc_change_core_state(core, MSM_VIDC_CORE_INIT_WAIT, __func__);
+	/* A previous successful open must not satisfy this firmware handshake. */
+	reinit_completion(&core->init_done);
 	core->smmu_fault_handled = false;
 	core->ssr.trigger = false;
 	core->pm_suspended = false;
@@ -4779,6 +4890,9 @@ int msm_vidc_core_init(struct msm_vidc_core *core)
 	if (!rc) {
 		d_vpr_e("%s: core init timed out\n", __func__);
 		rc = -ETIMEDOUT;
+	} else if (core->state != MSM_VIDC_CORE_INIT_WAIT) {
+		d_vpr_e("%s: firmware initialization aborted\n", __func__);
+		rc = -EIO;
 	} else {
 		msm_vidc_change_core_state(core, MSM_VIDC_CORE_INIT, __func__);
 		d_vpr_h("%s: system init wait completed\n", __func__);
@@ -5301,7 +5415,7 @@ int msm_vidc_flush_delayed_unmap_buffers(struct msm_vidc_inst *inst,
 			if (!found) {
 				if (map->refcount > 1) {
 					i_vpr_e(inst,
-						"%s: unexpected map refcount: %u device addr %#x\n",
+						"%s: unexpected map refcount: %u device addr %#llx\n",
 						__func__, map->refcount, map->device_addr);
 					msm_vidc_change_inst_state(inst, MSM_VIDC_ERROR, __func__);
 				}
@@ -5350,7 +5464,7 @@ void msm_vidc_destroy_buffers(struct msm_vidc_inst *inst)
 			continue;
 		list_for_each_entry_safe(buf, dummy, &buffers->list, list) {
 			i_vpr_h(inst,
-				"destroying internal buffer: type %d idx %d fd %d addr %#x size %d\n",
+				"destroying internal buffer: type %d idx %d fd %d addr %#llx size %d\n",
 				buf->type, buf->index, buf->fd, buf->device_addr, buf->buffer_size);
 			msm_vidc_destroy_internal_buffer(inst, buf);
 		}
@@ -5401,7 +5515,7 @@ void msm_vidc_destroy_buffers(struct msm_vidc_inst *inst)
 	}
 
 	list_for_each_entry_safe(dbuf, dummy_dbuf, &inst->dmabuf_tracker, list) {
-		i_vpr_e(inst, "%s: removing dma_buf %#x, refcount %u\n",
+		i_vpr_e(inst, "%s: removing dma_buf %pK, refcount %u\n",
 			__func__, dbuf->dmabuf, dbuf->refcount);
 		msm_vidc_memory_put_dmabuf_completely(inst, dbuf);
 	}

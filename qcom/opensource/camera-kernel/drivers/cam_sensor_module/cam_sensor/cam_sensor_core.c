@@ -15,6 +15,7 @@
 
 #if IS_ENABLED(CONFIG_ISPV3)
 #include <linux/ispv3_ioparam.h>
+#include <linux/delay.h>
 #endif
 
 static int cam_sensor_update_req_mgr(

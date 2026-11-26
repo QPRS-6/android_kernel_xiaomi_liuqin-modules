@@ -408,16 +408,14 @@ static int msm_cvp_populate_mem_cdsp(struct device *dev,
 	int ret;
 
 	mem_node = of_parse_phandle(dev->of_node, "memory-region", 0);
-	if (mem_node) {
-		ret = of_reserved_mem_device_init_by_idx(dev,
-				dev->of_node, 0);
-		of_node_put(dev->of_node);
-		if (ret) {
-			dprintk(CVP_ERR,
-				"Failed to initialize reserved mem, ret %d\n",
-				ret);
-			return ret;
-		}
+	if (!mem_node)
+		return -EINVAL;
+	ret = of_reserved_mem_device_init_by_idx(dev, dev->of_node, 0);
+	of_node_put(mem_node);
+	if (ret) {
+		dprintk(CVP_ERR,
+			"Failed to initialize reserved mem, ret %d\n", ret);
+		return ret;
 	}
 	res->mem_cdsp.dev = dev;
 
@@ -495,6 +493,12 @@ static int msm_cvp_populate_bus(struct device *dev,
 
 	bus->range[0] = range[0]; /* min */
 	bus->range[1] = range[1]; /* max */
+	if (range[0] > range[1] ||
+	    of_count_phandle_with_args(dev->of_node, "interconnects",
+		"#interconnect-cells") != 2) {
+		rc = -EINVAL;
+		goto err_bus;
+	}
 
 	buses->count++;
 	bus->dev = dev;
@@ -843,11 +847,16 @@ int cvp_read_platform_resources_from_dt(
 	res->firmware_base = (phys_addr_t)firmware_base;
 
 	kres = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	res->register_base = kres ? kres->start : -1;
-	res->register_size = kres ? (kres->end + 1 - kres->start) : -1;
+	if (!kres || !resource_size(kres) || resource_size(kres) > U32_MAX)
+		return -EINVAL;
+	res->register_base = kres->start;
+	res->register_size = resource_size(kres);
 
-	kres = platform_get_resource(pdev, IORESOURCE_IRQ, 0);
-	res->irq = kres ? kres->start : -1;
+	/* Linux 6.6 maps the OF interrupt lazily, not through resource[]. */
+	rc = platform_get_irq(pdev, 0);
+	if (rc < 0)
+		return rc;
+	res->irq = rc;
 
 	rc = msm_cvp_load_subcache_info(res);
 	if (rc)
@@ -925,7 +934,7 @@ static int msm_cvp_setup_context_bank(struct msm_cvp_platform_resources *res,
 		struct context_bank_info *cb, struct device *dev)
 {
 	int rc = 0;
-	struct bus_type *bus;
+	const struct bus_type *bus;
 
 	if (!dev || !cb || !res) {
 		dprintk(CVP_ERR,
@@ -949,8 +958,14 @@ static int msm_cvp_setup_context_bank(struct msm_cvp_platform_resources *res,
 	if (!dev->dma_parms)
 		dev->dma_parms =
 			devm_kzalloc(dev, sizeof(*dev->dma_parms), GFP_KERNEL);
-	dma_set_max_seg_size(dev, DMA_BIT_MASK(32));
-	dma_set_seg_boundary(dev, DMA_BIT_MASK(64));
+	if (!dev->dma_parms)
+		return -ENOMEM;
+	rc = dma_set_max_seg_size(dev, DMA_BIT_MASK(32));
+	if (rc)
+		return rc;
+	rc = dma_set_seg_boundary(dev, DMA_BIT_MASK(64));
+	if (rc)
+		return rc;
 
 	dprintk(CVP_CORE, "Attached %s and created mapping\n", dev_name(dev));
 	dprintk(CVP_CORE,
@@ -1022,13 +1037,12 @@ static int msm_cvp_populate_context_bank(struct device *dev,
 	}
 
 	INIT_LIST_HEAD(&cb->list);
-	list_add_tail(&cb->list, &core->resources.context_banks);
 
 	rc = of_property_read_string(np, "label", &cb->name);
 	if (rc) {
 		dprintk(CVP_CORE,
 			"Failed to read cb label from device tree\n");
-		rc = 0;
+		return rc;
 	}
 
 	dprintk(CVP_CORE, "%s: context bank has name %s\n", __func__, cb->name);
@@ -1060,7 +1074,7 @@ static int msm_cvp_populate_context_bank(struct device *dev,
 	cb->domain = iommu_get_domain_for_dev(dev);
 	if (IS_ERR_OR_NULL(cb->domain)) {
 		dprintk(CVP_ERR, "Create domain failed\n");
-		rc = -ENODEV;
+		rc = cb->domain ? PTR_ERR(cb->domain) : -EPROBE_DEFER;
 		goto err_setup_cb;
 	}
 
@@ -1072,11 +1086,91 @@ static int msm_cvp_populate_context_bank(struct device *dev,
 
 	iommu_set_fault_handler(cb->domain,
 		msm_cvp_smmu_fault_handler, (void *)core);
+	dev_set_drvdata(dev, cb);
+	list_add_tail(&cb->list, &core->resources.context_banks);
 
 	return 0;
 
 err_setup_cb:
-	list_del(&cb->list);
+	list_del_init(&cb->list);
+	return rc;
+}
+
+int cvp_remove_context_bank(struct platform_device *pdev)
+{
+	struct context_bank_info *cb = dev_get_drvdata(&pdev->dev);
+
+	if (!cb)
+		return 0;
+	iommu_set_fault_handler(cb->domain, NULL, NULL);
+	list_del_init(&cb->list);
+	dev_set_drvdata(&pdev->dev, NULL);
+	return 0;
+}
+
+int cvp_check_subdevices(struct msm_cvp_core *core)
+{
+	struct device_node *child;
+	struct context_bank_info *cb;
+	struct bus_info *bus;
+	const char *label;
+	unsigned int cb_count = 0, bus_count = 0;
+	unsigned int i;
+	bool found;
+	int rc;
+
+	if (!core || !core->resources.pdev)
+		return -EINVAL;
+
+	for_each_available_child_of_node(core->resources.pdev->dev.of_node,
+			child) {
+		if (of_device_is_compatible(child, "qcom,msm-cvp,context-bank")) {
+			rc = of_property_read_string(child, "label", &label);
+			if (rc)
+				goto put_child;
+			found = false;
+			list_for_each_entry(cb, &core->resources.context_banks, list) {
+				if (cb->dev->of_node == child && cb->domain &&
+				    dev_get_drvdata(cb->dev) == cb) {
+					found = true;
+					break;
+				}
+			}
+			if (!found) {
+				dev_err(&core->resources.pdev->dev,
+					"context bank %s has not bound\n", label);
+				rc = -EPROBE_DEFER;
+				goto put_child;
+			}
+			cb_count++;
+		} else if (of_device_is_compatible(child, "qcom,msm-cvp,bus")) {
+			found = false;
+			for (i = 0; i < core->resources.bus_set.count; i++) {
+				bus = &core->resources.bus_set.bus_tbl[i];
+				if (bus->dev->of_node == child) {
+					found = true;
+					break;
+				}
+			}
+			if (!found) {
+				rc = -EPROBE_DEFER;
+				goto put_child;
+			}
+			bus_count++;
+		} else if (of_device_is_compatible(child, "qcom,msm-cvp,mem-cdsp")) {
+			if (!core->resources.mem_cdsp.dev ||
+			    core->resources.mem_cdsp.dev->of_node != child) {
+				rc = -EPROBE_DEFER;
+				goto put_child;
+			}
+		}
+	}
+	return cb_count && bus_count >= 2 &&
+		(!core->resources.dsp_enabled || core->resources.mem_cdsp.dev) ?
+		0 : -ENODEV;
+
+put_child:
+	of_node_put(child);
 	return rc;
 }
 

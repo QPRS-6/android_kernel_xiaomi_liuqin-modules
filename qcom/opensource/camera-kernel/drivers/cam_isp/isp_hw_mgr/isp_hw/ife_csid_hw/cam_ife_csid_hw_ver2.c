@@ -1025,7 +1025,7 @@ static int cam_ife_csid_ver2_rx_err_bottom_half(
 		for (i = 0; i < 4; i++) {
 			/* NOTE: Hardware specific bits */
 			if (irq_status & (IFE_CSID_VER2_RX_LANE0_FIFO_OVERFLOW << i)) {
-				tmp_len += scnprintf(tmp_buf + tmp_len, 10 - tmp_len, " %d", i);
+				tmp_len += scnprintf(tmp_buf + tmp_len, 10 - tmp_len, " %zu", i);
 				lane_overflow = true;
 			}
 		}
@@ -1101,17 +1101,17 @@ static int cam_ife_csid_ver2_rx_err_bottom_half(
 					long_pkt_ftr_val >> 16);
 			}
 			/* xiaomi add for mipi phy backup setting begin*/
-			p = soc_info->dev->of_node->name;
-			p += strlen(soc_info->dev->of_node->name) - 1;
-			if (p) {
-				kstrtou8(p, 0, &phy_index);
+			p = soc_info->dev->of_node ? soc_info->dev->of_node->name : NULL;
+			if (p && *p && !kstrtou8(p + strlen(p) - 1, 0, &phy_index) &&
+			    phy_index < ARRAY_SIZE(soc_info->phy_cfg_current_index)) {
 				CAM_INFO(CAM_ISP, "PHY_CRC_ERROR phy_index[%d]", phy_index);
 				soc_info->phy_cfg_current_index[phy_index]++;
 				if (soc_info->phy_cfg_current_index[phy_index] >= 0xF) {
 					soc_info->phy_cfg_current_index[phy_index] = 0xF;
 				}
 				XM_MIPI_KMD_SET_CTRL_FLAG_VAL(phy_index, soc_info->phy_cfg_current_index[phy_index]);
-			}
+			} else
+				CAM_ERR(CAM_ISP, "PHY_CRC_ERROR invalid PHY index for %s", p ?: "(no node)");
 			/* xiaomi add for mipi phy backup setting end*/
 		}
 
@@ -2378,6 +2378,7 @@ static int cam_ife_csid_hw_ver2_config_rx(
 	case CAM_ISP_IFE_IN_RES_TPG:
 		csid_hw->rx_cfg.phy_sel = 0;
 		csid_hw->rx_cfg.tpg_mux_sel = 0;
+		fallthrough;
 	case CAM_ISP_IFE_IN_RES_CPHY_TPG_0:
 		csid_hw->rx_cfg.tpg_mux_sel = 1;
 		csid_hw->rx_cfg.tpg_num_sel = 1;
@@ -4626,6 +4627,7 @@ static int cam_ife_csid_ver2_top_cfg(
 
 	case CAM_IFE_CSID_INPUT_CORE_SFE:
 		csid_hw->top_cfg.out_ife_en = false;
+		fallthrough;
 	case CAM_IFE_CSID_INPUT_CORE_SFE_IFE:
 
 		if (top_args->core_idx == 0) {

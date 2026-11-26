@@ -9,6 +9,7 @@
 
 #include <linux/mutex.h>
 #include <linux/dma-buf.h>
+#include <linux/iosys-map.h>
 #if IS_REACHABLE(CONFIG_DMABUF_HEAPS)
 #include <linux/dma-heap.h>
 #endif
@@ -49,6 +50,7 @@ struct cam_presil_dmabuf_params {
  * @flags:          attributes of buffer
  * @vaddr:          IOVA of buffer
  * @kmdvaddr:       Kernel virtual address
+ * @cpu_map:        Complete exporter map retained until paired CPU release
  * @active:         state of the buffer
  * @release_deferred: Buffer is deferred for release
  * @is_imported:    Flag indicating if buffer is imported from an FD in user space
@@ -75,6 +77,7 @@ struct cam_mem_buf_queue {
 	uint32_t flags;
 	dma_addr_t vaddr;
 	uintptr_t kmdvaddr;
+	struct iosys_map cpu_map;
 	bool active;
 	bool release_deferred;
 	bool is_imported;

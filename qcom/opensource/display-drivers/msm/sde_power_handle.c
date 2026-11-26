@@ -286,7 +286,7 @@ static int sde_power_parse_dt_clock(struct platform_device *pdev,
 			mp->clk_config[i].type = DSS_CLK_MMRM;
 			mp->clk_config[i].mmrm.clk_id = clock_mmrm;
 		}
-		pr_debug("clk[%d]:%d mmrm:%d rate:%d name:%s dev:%s\n",
+		pr_debug("clk[%d] mmrm:%d rate:%d name:%s dev:%s\n",
 			i, clock_mmrm, clock_rate, clock_name,
 			pdev->name ? pdev->name : "<unknown>");
 
@@ -1028,7 +1028,7 @@ int sde_power_clk_set_rate(struct sde_power_handle *phandle, char *clock_name,
 
 			mp->clk_config[i].rate = rate;
 			mp->clk_config[i].mmrm.flags = flags;
-			pr_debug("set rate clk:%s rate:%lu flags:0x%x\n",
+			pr_debug("set rate clk:%s rate:%llu flags:0x%x\n",
 				clock_name, rate, flags);
 
 			SDE_ATRACE_BEGIN("sde_clk_set_rate");

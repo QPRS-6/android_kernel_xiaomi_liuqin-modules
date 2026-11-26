@@ -36,7 +36,7 @@ int md_eva_static_dump_register(const char *name, u64 virt, u64 phys, u64 size);
 /*
  * wrapper for static minidump unregister
 */
-void md_eva_static_dump_unregister(void);
+int md_eva_static_dump_unregister(void);
 
 /*
  * Fucntion to add dump region to queue
@@ -111,8 +111,9 @@ static inline int md_eva_static_dump_register(const char *name, u64 virt, u64 ph
 	return 0;
 }
 
-static inline void md_eva_static_dump_unregister(void)
+static inline int md_eva_static_dump_unregister(void)
 {
+	return 0;
 }
 
 static inline void add_va_node_to_list(enum cvp_dump_type type, void *buff_va,

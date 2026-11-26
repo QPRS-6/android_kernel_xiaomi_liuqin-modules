@@ -17,6 +17,7 @@
 #include "cam_cpas_hw_intf.h"
 #include "cam_cpas_hw.h"
 #include "cam_cpas_soc.h"
+#include <linux/delay.h>
 
 #define LLCC_RETRY 5
 

@@ -18,6 +18,7 @@
 #include <linux/bitops.h>
 #include <linux/delay.h>
 #include <linux/debugfs.h>
+#include <linux/overflow.h>
 #include <media/cam_defs.h>
 #include <media/cam_icp.h>
 #include <media/cam_cpas.h>
@@ -71,6 +72,19 @@ static const struct hfi_ops hfi_lx7_ops = {
 };
 
 static struct cam_icp_hw_mgr icp_hw_mgr;
+
+/* Serialize variable direct payloads into the checked whole packet allocation. */
+static int cam_icp_copy_direct_payload(struct hfi_cmd_ipebps_async *cmd,
+	size_t allocated, const void *payload, size_t bytes)
+{
+	size_t offset = offsetof(struct hfi_cmd_ipebps_async, payload.direct);
+
+	if (!cmd || !payload || allocated < offset ||
+	    allocated != cmd->size || bytes > allocated - offset)
+		return -EINVAL;
+	memcpy((uint8_t *)cmd + offset, payload, bytes);
+	return 0;
+}
 
 static void cam_icp_mgr_process_dbg_buf(unsigned int debug_lvl);
 
@@ -3592,8 +3606,12 @@ static int cam_icp_mgr_abort_handle_wq(
 		abort_data.abort.num_req_ids = 1;
 		abort_data.abort.num_req_id[0] = task_data->request_id;
 	}
-	memcpy(abort_cmd->payload.direct, &abort_data,
+	rc = cam_icp_copy_direct_payload(abort_cmd, packet_size, &abort_data,
 		sizeof(abort_data));
+	if (rc) {
+		kfree(abort_cmd);
+		return rc;
+	}
 
 	rc = hfi_write_cmd(abort_cmd);
 	if (rc) {
@@ -3697,8 +3715,12 @@ static int cam_icp_mgr_destroy_handle(
 	destroy_cmd->fw_handles[0] = ctx_data->fw_handle;
 	destroy_cmd->user_data1 = PTR_TO_U64(ctx_data);
 	destroy_cmd->user_data2 = (uint64_t)0x0;
-	memcpy(destroy_cmd->payload.direct, &ctx_data->temp_payload,
-		sizeof(uint64_t));
+	rc = cam_icp_copy_direct_payload(destroy_cmd, packet_size,
+		&ctx_data->temp_payload, sizeof(uint64_t));
+	if (rc) {
+		kfree(destroy_cmd);
+		return rc;
+	}
 
 	rc = hfi_write_cmd(destroy_cmd);
 	if (rc) {
@@ -4771,56 +4793,64 @@ static int cam_icp_mgr_process_io_cfg(struct cam_icp_hw_mgr *hw_mgr,
 static int cam_icp_process_stream_settings(
 	struct cam_icp_hw_ctx_data *ctx_data,
 	struct cam_cmd_mem_regions *cmd_mem_regions,
-	bool map_unmap)
+	bool map_unmap, size_t region_bytes)
 {
 	int rc = 0, i = 0;
 	size_t packet_size, map_cmd_size, len;
 	dma_addr_t iova;
 	unsigned long rem_jiffies;
 	int timeout = 5000;
+	const struct cam_cmd_mem_region_info *regions;
 	struct hfi_cmd_ipe_bps_map  *map_cmd;
 	struct hfi_cmd_ipebps_async *async_direct;
 
-	map_cmd_size =
-		sizeof(struct hfi_cmd_ipe_bps_map) +
-		((cmd_mem_regions->num_regions - 1) *
-		sizeof(struct mem_map_region_data));
+	if (!ctx_data || !cmd_mem_regions ||
+	    region_bytes < offsetof(struct cam_cmd_mem_regions, map_info_array) ||
+	    !cmd_mem_regions->num_regions || cmd_mem_regions->num_regions >
+	    (region_bytes - offsetof(struct cam_cmd_mem_regions, map_info_array)) /
+	    sizeof(struct cam_cmd_mem_region_info))
+		return -EINVAL;
+	map_cmd_size = struct_size(map_cmd, mem_map_region_sets,
+		cmd_mem_regions->num_regions);
+	if (map_cmd_size == SIZE_MAX)
+		return -EOVERFLOW;
 
 	map_cmd = kzalloc(map_cmd_size, GFP_KERNEL);
 	if (!map_cmd)
 		return -ENOMEM;
 
+	regions = (const void *)cmd_mem_regions->map_info_array;
 	for (i = 0; i < cmd_mem_regions->num_regions; i++) {
 		rc = cam_mem_get_io_buf(
-			cmd_mem_regions->map_info_array[i].mem_handle,
+			regions[i].mem_handle,
 			icp_hw_mgr.iommu_hdl, &iova, &len, NULL);
 		if (rc) {
 			CAM_ERR(CAM_ICP,
 				"Failed to get cmd region iova for handle %u",
-				cmd_mem_regions->map_info_array[i].mem_handle);
+				regions[i].mem_handle);
 			kfree(map_cmd);
 			return -EINVAL;
 		}
 
 		/* FW/CDM buffers are expected to be mapped in 32-bit address range */
 		map_cmd->mem_map_region_sets[i].start_addr = (uint32_t)iova +
-			(cmd_mem_regions->map_info_array[i].offset);
+			(regions[i].offset);
 		map_cmd->mem_map_region_sets[i].len = (uint32_t) len;
 
 		CAM_DBG(CAM_ICP, "Region %u mem_handle %d iova %pK len %u",
-			(i+1), cmd_mem_regions->map_info_array[i].mem_handle,
+			(i+1), regions[i].mem_handle,
 			(uint32_t)iova, (uint32_t)len);
 	}
 
 	map_cmd->mem_map_request_num = cmd_mem_regions->num_regions;
 	map_cmd->user_data = 0;
 
-	packet_size =
-		sizeof(struct hfi_cmd_ipebps_async) +
-		(sizeof(struct hfi_cmd_ipe_bps_map) +
-		((cmd_mem_regions->num_regions - 1) *
-		sizeof(struct mem_map_region_data))) -
-		sizeof(((struct hfi_cmd_ipebps_async *)0)->payload.direct);
+	packet_size = size_add(offsetof(struct hfi_cmd_ipebps_async, payload.direct),
+		map_cmd_size);
+	if (packet_size > U32_MAX) {
+		kfree(map_cmd);
+		return -EOVERFLOW;
+	}
 
 	async_direct = kzalloc(packet_size, GFP_KERNEL);
 	if (!async_direct) {
@@ -4838,8 +4868,10 @@ static int cam_icp_process_stream_settings(
 	async_direct->fw_handles[0] = ctx_data->fw_handle;
 	async_direct->user_data1 = (uint64_t)ctx_data;
 	async_direct->user_data2 = (uint64_t)0x0;
-	memcpy(async_direct->payload.direct, map_cmd,
+	rc = cam_icp_copy_direct_payload(async_direct, packet_size, map_cmd,
 		map_cmd_size);
+	if (rc)
+		goto end;
 
 	reinit_completion(&ctx_data->wait_complete);
 	rc = hfi_write_cmd(async_direct);
@@ -5031,7 +5063,7 @@ static int cam_icp_packet_generic_blob_handler(void *user_data,
 	case CAM_ICP_CMD_GENERIC_BLOB_FW_MEM_MAP:
 		cmd_mem_regions =
 			(struct cam_cmd_mem_regions *)blob_data;
-		if (cmd_mem_regions->num_regions <= 0) {
+		if (blob_size < sizeof(*cmd_mem_regions) || cmd_mem_regions->num_regions <= 0) {
 			rc = -EINVAL;
 			CAM_ERR(CAM_ICP,
 				"Invalid number of regions for FW map %u",
@@ -5041,14 +5073,14 @@ static int cam_icp_packet_generic_blob_handler(void *user_data,
 				"Processing blob for mapping %u regions",
 				cmd_mem_regions->num_regions);
 			rc = cam_icp_process_stream_settings(ctx_data,
-				cmd_mem_regions, true);
+				cmd_mem_regions, true, blob_size);
 		}
 		break;
 
 	case CAM_ICP_CMD_GENERIC_BLOB_FW_MEM_UNMAP:
 		cmd_mem_regions =
 			(struct cam_cmd_mem_regions *)blob_data;
-		if (cmd_mem_regions->num_regions <= 0) {
+		if (blob_size < sizeof(*cmd_mem_regions) || cmd_mem_regions->num_regions <= 0) {
 			rc = -EINVAL;
 			CAM_ERR(CAM_ICP,
 				"Invalid number of regions for FW unmap %u",
@@ -5058,7 +5090,7 @@ static int cam_icp_packet_generic_blob_handler(void *user_data,
 				"Processing blob for unmapping %u regions",
 				cmd_mem_regions->num_regions);
 			rc = cam_icp_process_stream_settings(ctx_data,
-				cmd_mem_regions, false);
+				cmd_mem_regions, false, blob_size);
 		}
 		break;
 
@@ -6094,11 +6126,16 @@ static int cam_icp_mgr_acquire_hw(void *hw_mgr_priv, void *acquire_hw_args)
 		if (rc)
 			goto get_io_buf_failed;
 
-		if (icp_hw_mgr.icp_debug_type)
-			hfi_set_debug_level(icp_hw_mgr.icp_debug_type,
+		if (icp_hw_mgr.icp_debug_type) {
+			rc = hfi_set_debug_level(icp_hw_mgr.icp_debug_type,
 				icp_hw_mgr.icp_dbg_lvl);
+			if (rc)
+				goto ubwc_cfg_failed;
+		}
 
-		hfi_set_fw_dump_level(icp_hw_mgr.icp_fw_dump_lvl);
+		rc = hfi_set_fw_dump_level(icp_hw_mgr.icp_fw_dump_lvl);
+		if (rc)
+			goto ubwc_cfg_failed;
 
 		rc = cam_icp_send_ubwc_cfg(hw_mgr);
 		if (rc)
@@ -6137,7 +6174,7 @@ static int cam_icp_mgr_acquire_hw(void *hw_mgr_priv, void *acquire_hw_args)
 	cmd_mem_region.map_info_array[0].flags = 0;
 
 	rc = cam_icp_process_stream_settings(ctx_data,
-		&cmd_mem_region, true);
+		&cmd_mem_region, true, sizeof(cmd_mem_region));
 	if (rc) {
 		CAM_ERR(CAM_ICP,
 			"sending config io mapping failed rc %d", rc);
@@ -6163,7 +6200,7 @@ static int cam_icp_mgr_acquire_hw(void *hw_mgr_priv, void *acquire_hw_args)
 	}
 
 	rc = cam_icp_process_stream_settings(ctx_data,
-		&cmd_mem_region, false);
+		&cmd_mem_region, false, sizeof(cmd_mem_region));
 	if (rc) {
 		CAM_ERR(CAM_ICP,
 			"sending config io unmapping failed %d", rc);
@@ -6233,7 +6270,7 @@ copy_to_user_failed:
 	ctx_data->hfi_frame_process.bitmap = NULL;
 ioconfig_failed:
 	cam_icp_process_stream_settings(ctx_data,
-		&cmd_mem_region, false);
+		&cmd_mem_region, false, sizeof(cmd_mem_region));
 send_map_info_failed:
 	cam_icp_mgr_destroy_handle(ctx_data);
 create_handle_failed:

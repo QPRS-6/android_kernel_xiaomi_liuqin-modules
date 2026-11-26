@@ -84,6 +84,7 @@ struct msm_vidc_core {
 	struct msm_vidc_platform              *platform;
 	struct msm_vidc_platform_ops          *platform_ops;
 	u8 __iomem                            *register_base_addr;
+	bool                                   irq_requested;
 	u32                                    intr_status;
 	u32                                    spur_count;
 	u32                                    reg_count;

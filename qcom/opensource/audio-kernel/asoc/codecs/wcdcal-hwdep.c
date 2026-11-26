@@ -54,10 +54,44 @@ struct firmware_cal *wcdcal_get_fw_cal(struct fw_info *fw_data,
 EXPORT_SYMBOL(wcdcal_get_fw_cal);
 
 #if IS_ENABLED(CONFIG_AUDIO_QGKI)
+struct wcdcal_hwdep_data {
+	struct fw_info *fw_data;
+	struct firmware_cal *fw[WCD9XXX_MAX_CAL];
+};
+
+static void wcdcal_hwdep_free_cal(struct firmware_cal **fw)
+{
+	unsigned int i;
+
+	for (i = 0; i < WCD9XXX_MAX_CAL; i++) {
+		if (!fw[i])
+			continue;
+		kfree(fw[i]->data);
+		kfree(fw[i]);
+		fw[i] = NULL;
+	}
+}
+
+static void wcdcal_hwdep_private_free(struct snd_hwdep *hw)
+{
+	struct wcdcal_hwdep_data *data = hw->private_data;
+
+	if (!data)
+		return;
+	/* Core disconnect/free has drained hwdep users and codec MBHC first. */
+	/* Some other codecs free their fw_info in a failed probe; the owned
+	 * calibration list must not dereference that caller allocation here.
+	 */
+	wcdcal_hwdep_free_cal(data->fw);
+	kfree(data);
+	hw->private_data = NULL;
+}
+
 static int wcdcal_hwdep_ioctl_shared(struct snd_hwdep *hw,
 			struct wcdcal_ioctl_buffer fw_user)
 {
-	struct fw_info *fw_data = hw->private_data;
+	struct wcdcal_hwdep_data *hw_data = hw->private_data;
+	struct fw_info *fw_data = hw_data->fw_data;
 	struct firmware_cal **fw = fw_data->fw;
 	void *data;
 
@@ -148,7 +182,8 @@ static int wcdcal_hwdep_ioctl(struct snd_hwdep *hw, struct file *file,
 
 static int wcdcal_hwdep_release(struct snd_hwdep *hw, struct file *file)
 {
-	struct fw_info *fw_data = hw->private_data;
+	struct wcdcal_hwdep_data *data = hw->private_data;
+	struct fw_info *fw_data = data->fw_data;
 
 	mutex_lock(&fw_data->lock);
 	/* clear all the calibrations */
@@ -165,27 +200,34 @@ int wcd_cal_create_hwdep(void *data, int node,
 	struct snd_hwdep *hwdep;
 	struct firmware_cal **fw;
 	struct fw_info *fw_data = data;
+	struct wcdcal_hwdep_data *hw_data;
 	int err, cal_bit;
 
 	if (!fw_data || !component) {
 		pr_err("%s: wrong arguments passed\n", __func__);
 		return -EINVAL;
 	}
+	hw_data = kzalloc(sizeof(*hw_data), GFP_KERNEL);
+	if (!hw_data)
+		return -ENOMEM;
+	hw_data->fw_data = fw_data;
 
 	fw = fw_data->fw;
-	snprintf(hwname, strlen("Codec %s"), "Codec %s",
+	snprintf(hwname, sizeof(hwname), "Codec %s",
 		 component->name);
 	err = snd_hwdep_new(component->card->snd_card,
 			    hwname, node, &hwdep);
 	if (err < 0) {
 		dev_err(component->dev, "%s: new hwdep failed %d\n",
 				__func__, err);
+		kfree(hw_data);
 		return err;
 	}
-	snprintf(hwdep->name, strlen("Codec %s"), "Codec %s",
+	snprintf(hwdep->name, sizeof(hwdep->name), "Codec %s",
 		 component->name);
 	hwdep->iface = SNDRV_HWDEP_IFACE_AUDIO_CODEC;
-	hwdep->private_data = fw_data;
+	hwdep->private_data = hw_data;
+	hwdep->private_free = wcdcal_hwdep_private_free;
 	hwdep->ops.ioctl_compat = wcdcal_hwdep_ioctl_compat;
 	hwdep->ops.ioctl = wcdcal_hwdep_ioctl;
 	hwdep->ops.release = wcdcal_hwdep_release;
@@ -195,6 +237,7 @@ int wcd_cal_create_hwdep(void *data, int node,
 		set_bit(WCDCAL_UNINITIALISED,
 				&fw_data->wcdcal_state[cal_bit]);
 		fw[cal_bit] = kzalloc(sizeof *(fw[cal_bit]), GFP_KERNEL);
+		hw_data->fw[cal_bit] = fw[cal_bit];
 		if (!fw[cal_bit])
 			goto end;
 	}
@@ -208,15 +251,9 @@ int wcd_cal_create_hwdep(void *data, int node,
 	}
 	return 0;
 exit:
-	for_each_set_bit(cal_bit, fw_data->cal_bit, WCD9XXX_MAX_CAL) {
-		kfree(fw[cal_bit]->data);
-		fw[cal_bit]->data = NULL;
-	}
 end:
-	for_each_set_bit(cal_bit, fw_data->cal_bit, WCD9XXX_MAX_CAL) {
-		kfree(fw[cal_bit]);
-		fw[cal_bit] = NULL;
-	}
+	wcdcal_hwdep_free_cal(fw);
+	memset(hw_data->fw, 0, sizeof(hw_data->fw));
 	return -ENOMEM;
 }
 #else

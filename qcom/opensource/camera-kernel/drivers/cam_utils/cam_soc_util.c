@@ -16,6 +16,9 @@
 #include "cam_mem_mgr.h"
 #include "cam_presil_hw_access.h"
 #include "hwid.h"
+#include <linux/pinctrl/consumer.h>
+#include <linux/delay.h>
+#include <linux/of_gpio.h>
 
 #define CAM_TO_MASK(bitn)          (1 << (int)(bitn))
 #define CAM_IS_BIT_SET(mask, bit)  ((mask) & CAM_TO_MASK(bit))
@@ -2097,6 +2100,8 @@ static int cam_soc_util_get_dt_gpio_req_tbl(struct device_node *of_node,
 		CAM_ERR(CAM_UTIL, "gpio-req-tbl-num 0");
 		return 0;
 	}
+	if (count > U8_MAX)
+		return -EOVERFLOW;
 
 	val_array = kcalloc(count, sizeof(uint32_t), GFP_KERNEL);
 	if (!val_array)
@@ -2122,6 +2127,7 @@ static int cam_soc_util_get_dt_gpio_req_tbl(struct device_node *of_node,
 		if (val_array[i] >= gpio_array_size) {
 			CAM_ERR(CAM_UTIL, "gpio req tbl index %d invalid",
 				val_array[i]);
+			rc = -EINVAL;
 			goto free_gpio_req_tbl;
 		}
 		gconf->cam_gpio_req_tbl[i].gpio = gpio_array[val_array[i]];
@@ -2160,6 +2166,7 @@ static int cam_soc_util_get_dt_gpio_req_tbl(struct device_node *of_node,
 
 free_gpio_req_tbl:
 	kfree(gconf->cam_gpio_req_tbl);
+	gconf->cam_gpio_req_tbl = NULL;
 free_val_array:
 	kfree(val_array);
 	gconf->cam_gpio_req_tbl_size = 0;
@@ -2169,9 +2176,9 @@ free_val_array:
 
 static int cam_soc_util_get_gpio_info(struct cam_hw_soc_info *soc_info)
 {
-	int32_t rc = 0, i = 0;
+	int32_t rc = 0, i = 0, gpio;
 	uint16_t *gpio_array = NULL;
-	int16_t gpio_array_size = 0;
+	int gpio_array_size = 0;
 	struct cam_soc_gpio_data *gconf = NULL;
 	struct device_node *of_node = NULL;
 
@@ -2186,25 +2193,45 @@ static int cam_soc_util_get_gpio_info(struct cam_hw_soc_info *soc_info)
 		return -EINVAL;
 	}
 
-	gpio_array_size = of_gpio_count(of_node);
-
-	if (gpio_array_size <= 0)
+	if (!of_find_property(of_node, "gpios", NULL))
 		return 0;
+	gpio_array_size = of_count_phandle_with_args(of_node,
+		"gpios", "#gpio-cells");
+	if (gpio_array_size < 0)
+		return gpio_array_size;
+
+	if (!gpio_array_size)
+		return 0;
+	if (gpio_array_size > U8_MAX)
+		return -EOVERFLOW;
 
 	CAM_DBG(CAM_UTIL, "gpio count %d", gpio_array_size);
 
 	gpio_array = kcalloc(gpio_array_size, sizeof(uint16_t), GFP_KERNEL);
-	if (!gpio_array)
+	if (!gpio_array) {
+		rc = -ENOMEM;
 		goto free_gpio_conf;
+	}
 
 	for (i = 0; i < gpio_array_size; i++) {
-		gpio_array[i] = of_get_gpio(of_node, i);
+		gpio = of_get_named_gpio(of_node, "gpios", i);
+		if (gpio < 0) {
+			rc = gpio;
+			goto free_gpio_array;
+		}
+		if (!gpio_is_valid(gpio) || gpio > U16_MAX) {
+			rc = -EINVAL;
+			goto free_gpio_array;
+		}
+		gpio_array[i] = gpio;
 		CAM_DBG(CAM_UTIL, "gpio_array[%d] = %d", i, gpio_array[i]);
 	}
 
 	gconf = kzalloc(sizeof(*gconf), GFP_KERNEL);
-	if (!gconf)
-		return -ENOMEM;
+	if (!gconf) {
+		rc = -ENOMEM;
+		goto free_gpio_array;
+	}
 
 	rc = cam_soc_util_get_dt_gpio_req_tbl(of_node, gconf, gpio_array,
 		gpio_array_size);
@@ -2231,6 +2258,10 @@ static int cam_soc_util_get_gpio_info(struct cam_hw_soc_info *soc_info)
 
 free_gpio_array:
 	kfree(gpio_array);
+	if (gconf) {
+		kfree(gconf->cam_gpio_req_tbl);
+		gconf->cam_gpio_req_tbl = NULL;
+	}
 free_gpio_conf:
 	kfree(gconf);
 	soc_info->gpio_data = NULL;
@@ -2273,13 +2304,11 @@ static int cam_soc_util_request_gpio_table(
 			rc = gpio_request_one(gpio_tbl[i].gpio,
 				gpio_tbl[i].flags, gpio_tbl[i].label);
 			if (rc) {
-				/*
-				 * After GPIO request fails, contine to
-				 * apply new gpios, outout a error message
-				 * for driver bringup debug
-				 */
 				CAM_ERR(CAM_UTIL, "gpio %d:%s request fails",
 					gpio_tbl[i].gpio, gpio_tbl[i].label);
+				while (i--)
+					gpio_free(gpio_tbl[i].gpio);
+				return rc;
 			}
 		}
 	} else {
@@ -2366,6 +2395,25 @@ static uint32_t next_dummy_irq_line_num = 0x000f;
 struct resource dummy_irq_line[512];
 #endif
 
+static int cam_soc_util_resolve_irq(struct cam_hw_soc_info *soc_info)
+{
+	int irq = platform_get_irq_byname(soc_info->pdev, soc_info->irq_name);
+
+	if (irq < 0)
+		return irq;
+	if (!irq)
+		return -EINVAL;
+	/* 6.6 OF platform devices lazily translate IRQs, not resource entries. */
+	soc_info->mapped_irq_resource = (struct resource) {
+		.start = irq,
+		.end = irq,
+		.flags = IORESOURCE_IRQ,
+		.name = soc_info->irq_name,
+	};
+	soc_info->irq_line = &soc_info->mapped_irq_resource;
+	return 0;
+}
+
 int cam_soc_util_get_dt_properties(struct cam_hw_soc_info *soc_info)
 {
 	struct device_node *of_node = NULL;
@@ -2390,6 +2438,8 @@ int cam_soc_util_get_dt_properties(struct cam_hw_soc_info *soc_info)
 		count = 0;
 	}
 	soc_info->num_mem_block = count;
+	if (count > CAM_SOC_MAX_BLOCK)
+		return -EOVERFLOW;
 
 	for (i = 0; i < soc_info->num_mem_block; i++) {
 		rc = of_property_read_string_index(of_node, "reg-names", i,
@@ -2430,13 +2480,10 @@ int cam_soc_util_get_dt_properties(struct cam_hw_soc_info *soc_info)
 			soc_info->dev_name);
 		rc = 0;
 	} else {
-		soc_info->irq_line =
-			platform_get_resource_byname(soc_info->pdev,
-			IORESOURCE_IRQ, soc_info->irq_name);
-		if (!soc_info->irq_line) {
+		rc = cam_soc_util_resolve_irq(soc_info);
+		if (rc) {
 			CAM_ERR(CAM_UTIL, "no irq resource");
 #ifndef CONFIG_CAM_PRESIL
-			rc = -ENODEV;
 			return rc;
 #else
 			/* Pre-sil for new devices not present on old */
@@ -3336,6 +3383,7 @@ static int cam_soc_util_dump_cont_reg_range(
 {
 	int         i = 0, rc = 0;
 	uint32_t    write_idx = 0;
+	uint32_t   *dump_data;
 
 	if (!soc_info || !dump_out_buf || !reg_read || !cmd_buf_end) {
 		CAM_ERR(CAM_UTIL,
@@ -3344,6 +3392,7 @@ static int cam_soc_util_dump_cont_reg_range(
 		rc = -EINVAL;
 		goto end;
 	}
+	dump_data = dump_out_buf->dump_data;
 
 	if ((reg_read->num_values) && ((reg_read->num_values > U32_MAX / 2) ||
 		(sizeof(uint32_t) > ((U32_MAX -
@@ -3381,9 +3430,9 @@ static int cam_soc_util_dump_cont_reg_range(
 			goto end;
 		}
 
-		dump_out_buf->dump_data[write_idx++] = reg_read->offset +
+		dump_data[write_idx++] = reg_read->offset +
 			(i * sizeof(uint32_t));
-		dump_out_buf->dump_data[write_idx++] =
+		dump_data[write_idx++] =
 			cam_soc_util_r(soc_info, base_idx,
 			(reg_read->offset + (i * sizeof(uint32_t))));
 		dump_out_buf->bytes_written += (2 * sizeof(uint32_t));
@@ -3400,6 +3449,7 @@ static int cam_soc_util_dump_dmi_reg_range(
 {
 	int        i = 0, rc = 0;
 	uint32_t   write_idx = 0;
+	uint32_t  *dump_data;
 
 	if (!soc_info || !dump_out_buf || !dmi_read || !cmd_buf_end) {
 		CAM_ERR(CAM_UTIL,
@@ -3408,6 +3458,7 @@ static int cam_soc_util_dump_dmi_reg_range(
 		rc = -EINVAL;
 		goto end;
 	}
+	dump_data = dump_out_buf->dump_data;
 
 	if (dmi_read->num_pre_writes > CAM_REG_DUMP_DMI_CONFIG_MAX ||
 		dmi_read->num_post_writes > CAM_REG_DUMP_DMI_CONFIG_MAX) {
@@ -3466,9 +3517,9 @@ static int cam_soc_util_dump_dmi_reg_range(
 		cam_soc_util_w_mb(soc_info, base_idx,
 			dmi_read->pre_read_config[i].offset,
 			dmi_read->pre_read_config[i].value);
-		dump_out_buf->dump_data[write_idx++] =
+		dump_data[write_idx++] =
 			dmi_read->pre_read_config[i].offset;
-		dump_out_buf->dump_data[write_idx++] =
+		dump_data[write_idx++] =
 			dmi_read->pre_read_config[i].value;
 		dump_out_buf->bytes_written += (2 * sizeof(uint32_t));
 	}
@@ -3484,9 +3535,9 @@ static int cam_soc_util_dump_dmi_reg_range(
 	}
 
 	for (i = 0; i < dmi_read->dmi_data_read.num_values; i++) {
-		dump_out_buf->dump_data[write_idx++] =
+		dump_data[write_idx++] =
 			dmi_read->dmi_data_read.offset;
-		dump_out_buf->dump_data[write_idx++] =
+		dump_data[write_idx++] =
 			cam_soc_util_r_mb(soc_info, base_idx,
 			dmi_read->dmi_data_read.offset);
 		dump_out_buf->bytes_written += (2 * sizeof(uint32_t));
@@ -3728,6 +3779,7 @@ static int cam_soc_util_user_reg_dump(
 {
 	int rc = 0;
 	int i;
+	struct cam_reg_read_info *ranges = NULL;
 	struct cam_reg_read_info  *reg_read_info = NULL;
 
 	if (!dump_args || !reg_dump_desc || !soc_info) {
@@ -3736,9 +3788,10 @@ static int cam_soc_util_user_reg_dump(
 			dump_args, reg_dump_desc, soc_info);
 		return -EINVAL;
 	}
+	ranges = (void *)reg_dump_desc->read_range;
 	for (i = 0; i < reg_dump_desc->num_read_range; i++) {
 
-		reg_read_info = &reg_dump_desc->read_range[i];
+		reg_read_info = &ranges[i];
 		if (reg_read_info->type ==
 				CAM_REG_DUMP_READ_TYPE_CONT_RANGE) {
 			rc = cam_soc_util_dump_cont_reg_range_user_buf(
@@ -3788,6 +3841,7 @@ int cam_soc_util_reg_dump_to_cmd_buf(void *ctx,
 	struct cam_reg_dump_desc         *reg_dump_desc = NULL;
 	struct cam_reg_dump_out_buffer   *dump_out_buf = NULL;
 	struct cam_reg_read_info         *reg_read_info = NULL;
+	const uint32_t                   *set_offsets = NULL;
 	struct cam_hw_soc_info           *soc_info;
 	uint32_t                          reg_base_idx = 0;
 
@@ -3864,12 +3918,13 @@ int cam_soc_util_reg_dump_to_cmd_buf(void *ctx,
 	CAM_DBG(CAM_UTIL,
 		"reg_input_info req_id: %llu ctx %pK num_dump_sets: %d",
 		req_id, ctx, reg_input_info->num_dump_sets);
+	set_offsets = (const void *)reg_input_info->dump_set_offsets;
 	for (i = 0; i < reg_input_info->num_dump_sets; i++) {
 		if ((cmd_in_data_end - cmd_buf_start) <= (uintptr_t)
-			reg_input_info->dump_set_offsets[i]) {
+			set_offsets[i]) {
 			CAM_ERR(CAM_UTIL,
 				"Invalid dump set offset: [%pK], cmd_buf_start: [%pK] cmd_in_data_end: [%pK]",
-				(uintptr_t)reg_input_info->dump_set_offsets[i],
+				(uintptr_t)set_offsets[i],
 				cmd_buf_start, cmd_in_data_end);
 			rc = -EINVAL;
 			goto end;
@@ -3877,7 +3932,7 @@ int cam_soc_util_reg_dump_to_cmd_buf(void *ctx,
 
 		reg_dump_desc = (struct cam_reg_dump_desc *)
 			(cmd_buf_start +
-			(uintptr_t)reg_input_info->dump_set_offsets[i]);
+			(uintptr_t)set_offsets[i]);
 		if ((reg_dump_desc->num_read_range > 1) &&
 			(sizeof(struct cam_reg_read_info) > ((U32_MAX -
 			sizeof(struct cam_reg_dump_desc)) /
@@ -3969,10 +4024,13 @@ int cam_soc_util_reg_dump_to_cmd_buf(void *ctx,
 		dump_out_buf->bytes_written = 0;
 
 		for (j = 0; j < reg_dump_desc->num_read_range; j++) {
+			struct cam_reg_read_info *ranges =
+				(void *)reg_dump_desc->read_range;
+
 			CAM_DBG(CAM_UTIL,
 				"Number of bytes written to cmd buffer: %u req_id: %llu",
 				dump_out_buf->bytes_written, req_id);
-			reg_read_info = &reg_dump_desc->read_range[j];
+			reg_read_info = &ranges[j];
 			if (reg_read_info->type ==
 				CAM_REG_DUMP_READ_TYPE_CONT_RANGE) {
 				rc = cam_soc_util_dump_cont_reg_range(soc_info,

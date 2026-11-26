@@ -1130,7 +1130,7 @@ int cam_synx_sync_signal(int32_t sync_obj, uint32_t synx_status)
 	case SYNX_STATE_SIGNALED_ERROR:
 		sync_status = CAM_SYNC_STATE_SIGNALED_ERROR;
 		break;
-	case 4: /* SYNX_STATE_SIGNALED_CANCEL: */
+	case SYNX_STATE_SIGNALED_CANCEL:
 		sync_status = CAM_SYNC_STATE_SIGNALED_CANCEL;
 		break;
 	default:
@@ -1143,7 +1143,7 @@ int cam_synx_sync_signal(int32_t sync_obj, uint32_t synx_status)
 	rc = cam_sync_signal(sync_obj, sync_status, CAM_SYNC_COMMON_EVENT_SYNX);
 	if (rc) {
 		CAM_ERR(CAM_SYNC,
-			"synx signal failed with %d, sync_obj=%d, synx_status=%d, sync_status=%d",
+			"synx signal failed with %d, sync_obj=%d, synx_status=%d, sync_status=%d, rc=%d",
 			sync_obj, synx_status, sync_status, rc);
 	}
 
@@ -1262,8 +1262,11 @@ static int cam_sync_component_bind(struct device *dev,
 	CAM_DBG(CAM_SYNC, "Registering with synx driver");
 	cam_sync_configure_synx_obj(&sync_dev->params);
 	rc = cam_sync_register_synx_bind_ops(&sync_dev->params);
-	if (rc)
+	if (rc) {
+		debugfs_remove_recursive(sync_dev->dentry);
+		destroy_workqueue(sync_dev->work_queue);
 		goto v4l2_fail;
+	}
 #endif
 	CAM_DBG(CAM_SYNC, "Component bound successfully");
 	return rc;
@@ -1295,6 +1298,7 @@ static void cam_sync_component_unbind(struct device *dev,
 	video_device_release(sync_dev->vdev);
 	debugfs_remove_recursive(sync_dev->dentry);
 	sync_dev->dentry = NULL;
+	destroy_workqueue(sync_dev->work_queue);
 
 	for (i = 0; i < CAM_SYNC_MAX_OBJS; i++)
 		spin_lock_init(&sync_dev->row_spinlocks[i]);

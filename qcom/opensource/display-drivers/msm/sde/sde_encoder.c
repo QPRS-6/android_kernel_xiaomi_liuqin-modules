@@ -46,7 +46,9 @@
 #include "sde_encoder_dce.h"
 #include "sde_vm.h"
 #include "dsi_display.h"
+#include "dsi/dsi_backlight_liuqin.h"
 #include "dsi_drm.h"
+#include "msm_firstcommit_diag.h"
 #include <linux/delay.h>
 
 #define SDE_DEBUG_ENC(e, fmt, ...) SDE_DEBUG("enc%d " fmt,\
@@ -450,12 +452,23 @@ int sde_encoder_helper_wait_for_irq(struct sde_encoder_phys *phys_enc,
 	struct sde_encoder_irq *irq;
 	u32 irq_status;
 	int ret, i;
+	int entry_irq_idx;
+	static atomic_t diag_count = ATOMIC_INIT(0);
+	bool diag;
 
 	if (!phys_enc || !phys_enc->hw_pp || !wait_info || intr_idx >= INTR_IDX_MAX) {
 		SDE_ERROR("invalid params\n");
 		return -EINVAL;
 	}
 	irq = &phys_enc->irq[intr_idx];
+	entry_irq_idx = irq->irq_idx;
+	diag = msm_firstcommit_diag_take(&diag_count);
+	if (diag)
+		pr_info("SDE_FIRSTCOMMIT irqwait begin enc=%u intf=%u intr=%u irq_idx=%d hw=%u pending=%d enable_state=%u vblank_refs=%d requested_irq=%d\n",
+			DRMID(phys_enc->parent), phys_enc->intf_idx, intr_idx,
+			entry_irq_idx, irq->hw_idx, atomic_read(wait_info->atomic_cnt),
+			phys_enc->enable_state, atomic_read(&phys_enc->vblank_refcount),
+			phys_enc->sde_kms ? phys_enc->sde_kms->irq_enabled : 0);
 
 	/* note: do master / slave checking outside */
 
@@ -533,6 +546,11 @@ int sde_encoder_helper_wait_for_irq(struct sde_encoder_phys *phys_enc,
 	SDE_EVT32_VERBOSE(DRMID(phys_enc->parent), intr_idx, irq->hw_idx,
 		irq->irq_idx, ret, phys_enc->hw_pp->idx - PINGPONG_0,
 		atomic_read(wait_info->atomic_cnt), SDE_EVTLOG_FUNC_EXIT);
+	if (diag)
+		pr_info("SDE_FIRSTCOMMIT irqwait end enc=%u intr=%u entry_irq=%d current_irq=%d ret=%d pending=%d vblank_refs=%d\n",
+			DRMID(phys_enc->parent), intr_idx, entry_irq_idx,
+			irq->irq_idx, ret, atomic_read(wait_info->atomic_cnt),
+			atomic_read(&phys_enc->vblank_refcount));
 
 	return ret;
 }
@@ -4702,18 +4720,21 @@ end:
 }
 
 /* Waits until the video mode timing engine is in the active region */
-static void _sde_encoder_vid_wait_for_active(struct sde_encoder_virt *sde_enc)
+static int _sde_encoder_vid_wait_for_active(struct sde_encoder_virt *sde_enc)
 {
 	struct sde_encoder_phys *phys;
 	struct drm_display_mode *mode;
 	u32 ln_cnt, min_ln_cnt, active_mark_region;
-	int i, retry = 150;
+	int i, retry;
+	bool supported = false;
 
 	for (i = 0; i < sde_enc->num_phys_encs; i++) {
 		phys = sde_enc->phys_encs[i];
 		if (!phys || !phys->ops.get_line_count ||
 		    (phys->ops.is_master && !phys->ops.is_master(phys)))
 			continue;
+		supported = true;
+		retry = 150;
 
 		mode = &phys->cached_mode;
 		min_ln_cnt = (mode->vtotal - mode->vsync_start) +
@@ -4724,10 +4745,11 @@ static void _sde_encoder_vid_wait_for_active(struct sde_encoder_virt *sde_enc)
 		while (retry--) {
 			ln_cnt = phys->ops.get_line_count(phys);
 			if (ln_cnt > min_ln_cnt && ln_cnt < active_mark_region)
-				return;
+				return 0;
 			udelay(200);
 		}
 	}
+	return supported ? -ETIMEDOUT : -EOPNOTSUPP;
 }
 
 /* Xiaomi video mode panels need a gamma update matching the new refresh rate */
@@ -4753,17 +4775,102 @@ static void _sde_encoder_mi_fps_gamma(struct sde_encoder_virt *sde_enc)
 	panel = c_bridge->display->panel;
 	mutex_lock(&panel->panel_lock);
 	if (dsi_panel_mi_has_fps_gamma(panel)) {
-		_sde_encoder_vid_wait_for_active(sde_enc);
-		dsi_panel_mi_fps_gamma(panel);
+		int rc = _sde_encoder_vid_wait_for_active(sde_enc);
+
+		if (!rc)
+			dsi_panel_mi_fps_gamma(panel);
+		else
+			SDE_ERROR_ENC(sde_enc, "gamma active-window wait failed: %d\n", rc);
 	}
 	mutex_unlock(&panel->panel_lock);
+}
+
+static int _sde_encoder_m81_prepare_fps_pen(struct sde_encoder_virt *sde_enc,
+		struct dsi_bridge **locked_bridge)
+{
+	struct drm_bridge *bridge;
+	struct dsi_bridge *c_bridge;
+	struct dsi_panel *panel;
+	int rc;
+
+	*locked_bridge = NULL;
+
+	if (sde_enc->disp_info.intf_type != DRM_MODE_CONNECTOR_DSI ||
+	    !sde_encoder_check_curr_mode(&sde_enc->base, MSM_DISPLAY_VIDEO_MODE))
+		return 0;
+	bridge = drm_bridge_chain_get_first_bridge(&sde_enc->base);
+	if (!bridge)
+		return 0;
+	c_bridge = container_of(bridge, struct dsi_bridge, base);
+	if (!c_bridge->display || !c_bridge->display->panel ||
+	    !(c_bridge->dsi_mode.dsi_mode_flags & DSI_MODE_FLAG_VRR))
+		return 0;
+	panel = c_bridge->display->panel;
+	if (!liuqin_backlight_supported(panel))
+		return 0;
+
+	/* Original M81 takes panel_lock and waits for the active window BEFORE
+	 * hardware kickoff. Keep that lock through post-kickoff DDIC programming
+	 * so error recovery cannot power-cycle the panel between these steps.
+	 */
+	mutex_lock(&panel->panel_lock);
+	if (!panel->panel_initialized ||
+	    atomic_read(&panel->esd_recovery_pending) || panel->mi.esd_teardown) {
+		rc = -EHOSTDOWN;
+		goto error;
+	}
+	rc = _sde_encoder_vid_wait_for_active(sde_enc);
+	if (rc)
+		goto error;
+	/* Leaving the DDIC's 60Hz pen schedule for a non-120Hz mode uses the
+	 * original clear command, then a real vblank/active window before the
+	 * hardware kickoff and new rate command. Never substitute a rate.
+	 */
+	if (panel->mi.pen_fps == 60 &&
+	    c_bridge->dsi_mode.timing.refresh_rate != 120) {
+		if (!panel->cur_mode || !panel->cur_mode->priv_info ||
+		    !panel->cur_mode->priv_info->cmd_sets[DSI_CMD_SET_MI_PEN_CLEAR].count) {
+			rc = -ENODATA;
+			goto error;
+		}
+		rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_PEN_CLEAR);
+		if (rc)
+			goto error;
+		rc = sde_encoder_wait_for_event(&sde_enc->base, MSM_ENC_VBLANK);
+		if (rc)
+			goto error;
+		rc = _sde_encoder_vid_wait_for_active(sde_enc);
+		if (rc)
+			goto error;
+	}
+	*locked_bridge = c_bridge;
+	return 0;
+error:
+	mutex_unlock(&panel->panel_lock);
+	return rc;
+}
+
+static int _sde_encoder_m81_finish_fps_pen(struct dsi_bridge *locked_bridge)
+{
+	struct dsi_panel *panel;
+	int rc;
+
+	if (!locked_bridge)
+		return 0;
+	panel = locked_bridge->display->panel;
+	lockdep_assert_held(&panel->panel_lock);
+	rc = dsi_panel_mi_match_fps_pen(panel, &locked_bridge->dsi_mode);
+	mutex_unlock(&panel->panel_lock);
+	return rc;
 }
 
 void sde_encoder_kickoff(struct drm_encoder *drm_enc, bool config_changed)
 {
 	struct sde_encoder_virt *sde_enc;
 	struct sde_encoder_phys *phys;
+	struct dsi_bridge *locked_bridge = NULL;
 	unsigned int i;
+	int rc;
 
 	if (!drm_enc) {
 		SDE_ERROR("invalid encoder\n");
@@ -4788,6 +4895,9 @@ void sde_encoder_kickoff(struct drm_encoder *drm_enc, bool config_changed)
 	}
 
 	_sde_encoder_mi_fps_gamma(sde_enc);
+	rc = _sde_encoder_m81_prepare_fps_pen(sde_enc, &locked_bridge);
+	if (rc)
+		goto pen_error;
 
 	/* All phys encs are ready to go, trigger the kickoff */
 	_sde_encoder_kickoff_phys(sde_enc, config_changed);
@@ -4798,11 +4908,21 @@ void sde_encoder_kickoff(struct drm_encoder *drm_enc, bool config_changed)
 		if (phys && phys->ops.handle_post_kickoff)
 			phys->ops.handle_post_kickoff(phys);
 	}
+	rc = _sde_encoder_m81_finish_fps_pen(locked_bridge);
+	if (rc)
+		goto pen_error;
 
 	if (sde_enc->autorefresh_solver_disable &&
 			!_sde_encoder_is_autorefresh_enabled(sde_enc))
 		_sde_encoder_update_rsc_client(drm_enc, true);
+	goto done;
 
+pen_error:
+	SDE_ERROR_ENC(sde_enc, "M81 refresh/pen transition failed: %d\n", rc);
+	if (sde_enc->cur_master && sde_enc->cur_master->connector)
+		sde_connector_report_panel_cmd_error(sde_enc->cur_master->connector, rc);
+
+done:
 	SDE_ATRACE_END("encoder_kickoff");
 }
 

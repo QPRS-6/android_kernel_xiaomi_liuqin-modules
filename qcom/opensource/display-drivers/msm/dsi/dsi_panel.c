@@ -13,6 +13,7 @@
 #include <misc/isl97900_led.h>
 
 #include "dsi_panel.h"
+#include "dsi_backlight_liuqin.h"
 #include "dsi_ctrl_hw.h"
 #include "dsi_parser.h"
 #include "sde_dbg.h"
@@ -106,8 +107,11 @@ static int dsi_panel_vreg_put(struct dsi_panel *panel)
 	int rc = 0;
 	int i;
 
-	for (i = panel->power_info.count - 1; i >= 0; i--)
-		devm_regulator_put(panel->power_info.vregs[i].vreg);
+	for (i = panel->power_info.count - 1; i >= 0; i--) {
+		if (panel->power_info.vregs[i].vreg)
+			devm_regulator_put(panel->power_info.vregs[i].vreg);
+		panel->power_info.vregs[i].vreg = NULL;
+	}
 
 	return rc;
 }
@@ -692,6 +696,9 @@ int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl)
 		rc = dsi_panel_update_backlight(panel, bl_lvl);
 		break;
 	case DSI_BACKLIGHT_EXTERNAL:
+		rc = liuqin_backlight_set(panel, bl_lvl);
+		if (!rc)
+			dsi_panel_mi_external_backlight_done(panel, bl_lvl);
 		break;
 	case DSI_BACKLIGHT_PWM:
 		rc = dsi_panel_update_pwm_backlight(panel, bl_lvl);
@@ -746,7 +753,18 @@ static u32 dsi_panel_get_brightness(struct dsi_backlight_config *bl)
 void dsi_panel_bl_handoff(struct dsi_panel *panel)
 {
 	struct dsi_backlight_config *bl = &panel->bl_config;
+	int level;
 
+	if (liuqin_backlight_supported(panel)) {
+		level = liuqin_backlight_get(panel);
+		if (level < 0) {
+			DSI_ERR("[%s] external backlight handoff read failed: %d\n",
+				panel->name, level);
+			return;
+		}
+		bl->bl_level = level;
+		return;
+	}
 	bl->bl_level = dsi_panel_get_brightness(bl);
 }
 
@@ -832,6 +850,7 @@ static int dsi_panel_bl_register(struct dsi_panel *panel)
 	case DSI_BACKLIGHT_DCS:
 		break;
 	case DSI_BACKLIGHT_EXTERNAL:
+		rc = liuqin_backlight_ready(panel);
 		break;
 	case DSI_BACKLIGHT_PWM:
 		rc = dsi_panel_pwm_register(panel);
@@ -1399,7 +1418,7 @@ static int dsi_panel_parse_avr_caps(struct dsi_panel *panel,
 		return rc;
 	} else if (val > 1 && val != panel->dfps_caps.dfps_list_len) {
 		DSI_ERR("[%s] avr step list size %d not same as dfps list %d\n",
-				val, panel->dfps_caps.dfps_list_len);
+				panel->name, val, panel->dfps_caps.dfps_list_len);
 		return -EINVAL;
 	}
 
@@ -1991,6 +2010,14 @@ const char *cmd_set_prop_map[DSI_CMD_SET_MAX] = {
 	"mi,mdss-dsi-fps-60-gamma-command",
 	"mi,mdss-dsi-fps-90-gamma-command",
 	"mi,mdss-dsi-fps-120-gamma-command",
+	"qcom,mdss-dsi-dispparam-pen-144hz-command",
+	"qcom,mdss-dsi-dispparam-pen-120hz-command",
+	"qcom,mdss-dsi-dispparam-pen-90hz-command",
+	"qcom,mdss-dsi-dispparam-pen-60hz-command",
+	"qcom,mdss-dsi-dispparam-pen-50hz-command",
+	"qcom,mdss-dsi-dispparam-pen-48hz-command",
+	"qcom,mdss-dsi-dispparam-pen-30hz-command",
+	"mi,mdss-dsi-dispparam-pen-clear-command",
 };
 
 const char *cmd_set_state_map[DSI_CMD_SET_MAX] = {
@@ -2040,27 +2067,39 @@ const char *cmd_set_state_map[DSI_CMD_SET_MAX] = {
 	"mi,mdss-dsi-fps-60-gamma-command-state",
 	"mi,mdss-dsi-fps-90-gamma-command-state",
 	"mi,mdss-dsi-fps-120-gamma-command-state",
+	"qcom,mdss-dsi-dispparam-pen-144hz-command-state",
+	"qcom,mdss-dsi-dispparam-pen-120hz-command-state",
+	"qcom,mdss-dsi-dispparam-pen-90hz-command-state",
+	"qcom,mdss-dsi-dispparam-pen-60hz-command-state",
+	"qcom,mdss-dsi-dispparam-pen-50hz-command-state",
+	"qcom,mdss-dsi-dispparam-pen-48hz-command-state",
+	"qcom,mdss-dsi-dispparam-pen-30hz-command-state",
+	"mi,mdss-dsi-dispparam-pen-clear-command-state",
 };
 
 int dsi_panel_get_cmd_pkt_count(const char *data, u32 length, u32 *cnt)
 {
 	const u32 cmd_set_min_size = 7;
+	const u8 *bytes = (const u8 *)data;
 	u32 count = 0;
 	u32 packet_length;
-	u32 tmp;
+
+	if (!data || !cnt || !length)
+		return -EINVAL;
+	*cnt = 0;
 
 	while (length >= cmd_set_min_size) {
-		packet_length = cmd_set_min_size;
-		tmp = ((data[5] << 8) | (data[6]));
-		packet_length += tmp;
+		packet_length = cmd_set_min_size + ((u32)bytes[5] << 8) + bytes[6];
 		if (packet_length > length) {
 			DSI_ERR("format error\n");
 			return -EINVAL;
 		}
 		length -= packet_length;
-		data += packet_length;
+		bytes += packet_length;
 		count++;
 	}
+	if (length || !count)
+		return -EINVAL;
 
 	*cnt = count;
 	return 0;
@@ -2072,8 +2111,16 @@ int dsi_panel_create_cmd_packets(const char *data,
 					struct dsi_cmd_desc *cmd)
 {
 	int rc = 0;
-	int i, j;
+	u32 i, j, actual_count;
 	u8 *payload;
+
+	if (!cmd)
+		return -EINVAL;
+	rc = dsi_panel_get_cmd_pkt_count(data, length, &actual_count);
+	if (rc)
+		return rc;
+	if (actual_count != count)
+		return -EINVAL;
 
 	for (i = 0; i < count; i++) {
 		u32 size;
@@ -2083,7 +2130,7 @@ int dsi_panel_create_cmd_packets(const char *data,
 		cmd[i].msg.flags |= data[3];
 		cmd[i].ctrl = 0;
 		cmd[i].post_wait_ms = data[4];
-		cmd[i].msg.tx_len = ((data[5] << 8) | (data[6]));
+		cmd[i].msg.tx_len = ((u32)(u8)data[5] << 8) | (u8)data[6];
 
 		if (cmd[i].msg.flags & MIPI_DSI_MSG_BATCH_COMMAND)
 			cmd[i].last_command = false;
@@ -2107,9 +2154,11 @@ int dsi_panel_create_cmd_packets(const char *data,
 
 	return rc;
 error_free_payloads:
-	for (i = i - 1; i >= 0; i--) {
-		cmd--;
-		kfree(cmd->msg.tx_buf);
+	while (i) {
+		--i;
+		kfree(cmd[i].msg.tx_buf);
+		cmd[i].msg.tx_buf = NULL;
+		cmd[i].msg.tx_len = 0;
 	}
 
 	return rc;
@@ -2134,10 +2183,9 @@ void dsi_panel_dealloc_cmd_packets(struct dsi_panel_cmd_set *set)
 int dsi_panel_alloc_cmd_packets(struct dsi_panel_cmd_set *cmd,
 					u32 packet_count)
 {
-	u32 size;
-
-	size = packet_count * sizeof(*cmd->cmds);
-	cmd->cmds = kzalloc(size, GFP_KERNEL);
+	if (!cmd || !packet_count)
+		return -EINVAL;
+	cmd->cmds = kcalloc(packet_count, sizeof(*cmd->cmds), GFP_KERNEL);
 	if (!cmd->cmds)
 		return -ENOMEM;
 
@@ -2154,6 +2202,9 @@ static int dsi_panel_parse_cmd_sets_sub(struct dsi_panel_cmd_set *cmd,
 	const char *data;
 	const char *state;
 	u32 packet_count = 0;
+
+	if (!cmd || !utils || type >= DSI_CMD_SET_MAX)
+		return -EINVAL;
 
 	data = utils->get_property(utils->data, cmd_set_prop_map[type],
 			&length);
@@ -2196,15 +2247,19 @@ static int dsi_panel_parse_cmd_sets_sub(struct dsi_panel_cmd_set *cmd,
 	} else {
 		DSI_ERR("[%s] command state unrecognized-%s\n",
 		       cmd_set_state_map[type], state);
-		goto error_free_mem;
+		rc = -EINVAL;
+		goto error_free_payloads;
 	}
 
 	dsi_panel_mi_parse_cmd_update(cmd, cmd_set_prop_map[type], utils);
 
 	return rc;
+error_free_payloads:
+	dsi_panel_destroy_cmd_packets(cmd);
 error_free_mem:
 	kfree(cmd->cmds);
 	cmd->cmds = NULL;
+	cmd->count = 0;
 error:
 	return rc;
 
@@ -2230,18 +2285,33 @@ static int dsi_panel_parse_cmd_sets(
 
 		if (i == DSI_CMD_SET_PPS) {
 			rc = dsi_panel_alloc_cmd_packets(set, 1);
-			if (rc)
+			if (rc) {
 				DSI_ERR("failed to allocate cmd set %d, rc = %d\n",
 					i, rc);
+				goto error;
+			}
 			set->state = DSI_CMD_SET_STATE_LP;
 		} else {
 			rc = dsi_panel_parse_cmd_sets_sub(set, i, utils);
+			if (rc && rc != -ENOTSUPP) {
+				DSI_ERR("failed to parse present set %d, rc=%d\n", i, rc);
+				goto error;
+			}
 			if (rc)
 				DSI_DEBUG("failed to parse set %d\n", i);
 		}
 	}
 
 	rc = 0;
+	return rc;
+error:
+	while (i) {
+		set = &priv_info->cmd_sets[--i];
+		dsi_panel_destroy_cmd_packets(set);
+		dsi_panel_dealloc_cmd_packets(set);
+		kfree(set->updates);
+		memset(set, 0, sizeof(*set));
+	}
 	return rc;
 }
 
@@ -2765,12 +2835,24 @@ static void dsi_panel_parse_dsc_rc_profile(struct dsi_panel *panel)
 {
 	struct dsi_parser_utils *utils = &panel->utils;
 	const char *profile;
+	u64 panel_id;
 
 	panel->dsc_rc_profile = 0;
 
 	profile = utils->get_property(utils->data, "mi,dsc-rc-profile", NULL);
-	if (!profile)
+	if (!profile) {
+		/* The original M81 DT predates the explicit RC-profile property.
+		 * Its shipped driver selects Novatek RC tables and first-line BPG
+		 * 13 for both exact panel identities. Resolve at the panel root,
+		 * before utils->data is redirected to an individual timing node.
+		 */
+		if (!utils->read_u64(utils->data, "mi,panel-id", &panel_id) &&
+		    (panel_id == 0x004d383150420200ULL ||
+		     panel_id == 0x004d383150360200ULL))
+			panel->dsc_rc_profile = MSM_DSC_RC_NVT_MAX_QP |
+				MSM_DSC_RC_NVT_MIN_QP;
 		return;
+	}
 
 	if (!strcmp(profile, "nvt"))
 		panel->dsc_rc_profile = MSM_DSC_RC_NVT_MAX_QP;
@@ -3774,6 +3856,7 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 	panel = kzalloc(sizeof(*panel), GFP_KERNEL);
 	if (!panel)
 		return ERR_PTR(-ENOMEM);
+	mutex_init(&panel->panel_lock);
 
 	dsi_panel_setup_vm_ops(panel, trusted_vm_env);
 
@@ -3856,7 +3939,9 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 		DSI_ERR("failed to parse misc features, rc=%d\n", rc);
 
 	dsi_panel_parse_dsc_rc_profile(panel);
-	dsi_panel_mi_parse(panel);
+	rc = dsi_panel_mi_parse(panel);
+	if (rc)
+		goto error;
 
 	rc = dsi_panel_parse_hdr_config(panel);
 	if (rc)
@@ -3898,22 +3983,26 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 
 	drm_panel_add(&panel->drm_panel);
 
-	mutex_init(&panel->panel_lock);
-
 	return panel;
 error:
+	dsi_panel_mi_deinit(panel);
+	mutex_destroy(&panel->panel_lock);
 	kfree(panel);
 	return ERR_PTR(rc);
 }
 
 void dsi_panel_put(struct dsi_panel *panel)
 {
+	dsi_panel_mi_deinit(panel);
 	drm_panel_remove(&panel->drm_panel);
+	/* Regulator handles are acquired by dsi_panel_get, not bind/driver init. */
+	(void)dsi_panel_vreg_put(panel);
 
 	/* free resources allocated for ESD check */
 	dsi_panel_esd_config_deinit(&panel->esd_config);
 
 	kfree(panel->avr_caps.avr_step_fps_list);
+	mutex_destroy(&panel->panel_lock);
 	kfree(panel);
 }
 
@@ -4001,10 +4090,6 @@ int dsi_panel_drv_deinit(struct dsi_panel *panel)
 	if (rc)
 		DSI_ERR("[%s] failed to deinit gpios, rc=%d\n", panel->name,
 		       rc);
-
-	rc = dsi_panel_vreg_put(panel);
-	if (rc)
-		DSI_ERR("[%s] failed to put regs, rc=%d\n", panel->name, rc);
 
 	panel->host = NULL;
 	memset(&panel->mipi_device, 0x0, sizeof(panel->mipi_device));
@@ -5031,6 +5116,11 @@ int dsi_panel_post_enable(struct dsi_panel *panel)
 		       panel->name, rc);
 		goto error;
 	}
+
+	/* The shipped M81 LCD programs DDIC scan/pen timing at every real enable. */
+	rc = dsi_panel_mi_match_fps_pen(panel, panel->cur_mode);
+	if (rc)
+		goto error;
 
 	dsi_panel_mi_read_batch(panel);
 	dsi_panel_mi_fps_gamma(panel);

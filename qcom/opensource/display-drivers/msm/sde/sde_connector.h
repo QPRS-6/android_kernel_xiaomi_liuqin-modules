@@ -591,6 +591,10 @@ struct sde_connector {
 	u32 bl_scale;
 	u32 bl_scale_sv;
 	u32 unset_bl_level;
+	bool bl_update_pending;
+	u32 bl_applied_brightness;
+	bool bl_applied_valid;
+	u32 bl_last_nonzero;
 	bool allow_bl_update;
 	bool dimming_bl_notify_enabled;
 
@@ -1213,7 +1217,7 @@ int sde_connector_event_notify(struct drm_connector *connector, uint32_t type,
  * sde_connector_helper_bridge_enable - helper function for drm bridge enable
  * @connector: Pointer to DRM connector object
  */
-void sde_connector_helper_bridge_enable(struct drm_connector *connector);
+int sde_connector_helper_bridge_enable(struct drm_connector *connector);
 
 /**
  * sde_connector_get_panel_vfp - helper to get panel vfp
@@ -1229,6 +1233,7 @@ int sde_connector_get_panel_vfp(struct drm_connector *connector,
  * @connector: Pointer to DRM connector object
  */
 int sde_connector_esd_status(struct drm_connector *connector);
+void sde_connector_report_panel_cmd_error(struct drm_connector *connector, int error);
 
 const char *sde_conn_get_topology_name(struct drm_connector *conn,
 		struct msm_display_topology topology);

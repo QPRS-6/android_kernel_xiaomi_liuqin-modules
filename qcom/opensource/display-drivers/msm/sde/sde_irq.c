@@ -11,6 +11,7 @@
 
 #include "sde_irq.h"
 #include "sde_core_irq.h"
+#include "msm_firstcommit_diag.h"
 
 uint32_t g_sde_irq_status;
 
@@ -35,9 +36,13 @@ irqreturn_t sde_irq(struct msm_kms *kms)
 {
 	struct sde_kms *sde_kms = to_sde_kms(kms);
 	u32 interrupts;
+	static atomic_t diag_count = ATOMIC_INIT(0);
 
 	sde_kms->hw_intr->ops.get_interrupt_sources(sde_kms->hw_intr,
 			&interrupts);
+	if (msm_firstcommit_diag_take(&diag_count))
+		pr_info("SDE_FIRSTCOMMIT irq handler sources=%x requested_enabled=%d irq=%d\n",
+				interrupts, sde_kms->irq_enabled, sde_kms->irq_num);
 
 	/* store irq status in case of irq-storm debugging */
 	g_sde_irq_status = interrupts;

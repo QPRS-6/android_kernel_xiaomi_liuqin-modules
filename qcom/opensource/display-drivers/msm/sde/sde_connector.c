@@ -10,9 +10,13 @@
 
 #include "sde_kms.h"
 #include "sde_connector.h"
+#include "dsi/dsi_backlight_liuqin.h"
+#include "dsi/dsi_display_clone.h"
 #include "sde_encoder.h"
 #include "msm_cooling_device.h"
 #include <linux/backlight.h>
+#include <linux/interrupt.h>
+#include <linux/gpio.h>
 #include <linux/string.h>
 #include "dsi_drm.h"
 #include "dsi_display.h"
@@ -187,6 +191,9 @@ static int sde_backlight_device_update_status(struct backlight_device *bd)
 				display->panel->bl_config.brightness_max_level,
 				c_conn->clone_state, SDE_CLONE_CDEV_MAX_STATE));
 
+	if (brightness > 0)
+		c_conn->bl_last_nonzero = brightness;
+
 	display->panel->bl_config.brightness = brightness;
 	/* map UI brightness into driver backlight level with rounding */
 	bl_lvl = mult_frac(brightness, display->panel->bl_config.bl_max_level,
@@ -197,6 +204,7 @@ static int sde_backlight_device_update_status(struct backlight_device *bd)
 
 	if (!c_conn->allow_bl_update) {
 		c_conn->unset_bl_level = bl_lvl;
+		c_conn->bl_update_pending = true;
 		return 0;
 	}
 
@@ -204,6 +212,9 @@ static int sde_backlight_device_update_status(struct backlight_device *bd)
 
 	if (!sde_vm_owns_hw(sde_kms)) {
 		SDE_DEBUG("skipping bl update due to HW unavailablity\n");
+		c_conn->unset_bl_level = bl_lvl;
+		c_conn->bl_update_pending = true;
+		rc = -EAGAIN;
 		goto done;
 	}
 
@@ -217,9 +228,20 @@ static int sde_backlight_device_update_status(struct backlight_device *bd)
 		}
 		rc = c_conn->ops.set_backlight(&c_conn->base,
 				c_conn->display, bl_lvl);
-		if (!rc)
+		if (!rc) {
+			c_conn->bl_applied_brightness = brightness;
+			c_conn->bl_applied_valid = true;
 			sde_dimming_bl_notify(c_conn, &display->panel->bl_config);
-		c_conn->unset_bl_level = 0;
+			c_conn->unset_bl_level = 0;
+			c_conn->bl_update_pending = false;
+		} else {
+			c_conn->unset_bl_level = bl_lvl;
+			c_conn->bl_update_pending = true;
+		}
+	} else {
+		c_conn->unset_bl_level = bl_lvl;
+		c_conn->bl_update_pending = true;
+		rc = -EOPNOTSUPP;
 	}
 
 done:
@@ -230,7 +252,24 @@ done:
 
 static int sde_backlight_device_get_brightness(struct backlight_device *bd)
 {
-	return 0;
+	struct sde_connector *c_conn = bl_get_data(bd);
+	struct dsi_display *display = c_conn->display;
+	struct dsi_panel *panel = display->panel;
+	int level;
+
+	if (liuqin_backlight_supported(panel)) {
+		mutex_lock(&panel->panel_lock);
+		level = liuqin_backlight_get(panel);
+		mutex_unlock(&panel->panel_lock);
+		if (level < 0)
+			return level;
+		return mult_frac(level, panel->bl_config.brightness_max_level,
+				 panel->bl_config.bl_max_level);
+	}
+	/* Generic panels have no hardware readback here. Return only the last
+	 * successfully applied software value, never a fabricated fixed zero.
+	 */
+	return c_conn->bl_applied_valid ? c_conn->bl_applied_brightness : -ENODATA;
 }
 
 static const struct backlight_ops sde_backlight_device_ops = {
@@ -283,6 +322,7 @@ static int sde_clone_cdev_set_cur_state(struct thermal_cooling_device *cdev,
 
 	SDE_DEBUG("bl: clone cdev state:%lu\n", state);
 	c_conn->clone_state = state;
+	dsi_display_clone_cooling_notify(c_conn->display, &c_conn->base, cdev, state);
 	backlight_update_status(c_conn->bl_device);
 
 	return 0;
@@ -305,6 +345,7 @@ static void sde_clone_cdev_register(struct sde_connector *c_conn,
 
 	snprintf(name, BL_NODE_NAME_SIZE, "brightness%u-clone", index);
 	c_conn->clone_state = SDE_CLONE_CDEV_MAX_STATE;
+	dsi_display_clone_reset_thermal_limit(c_conn->display, &c_conn->base);
 	c_conn->clone_cdev = thermal_of_cooling_device_register(
 			dev->dev->of_node, name, c_conn, &sde_clone_cdev_ops);
 	if (IS_ERR(c_conn->clone_cdev)) {
@@ -377,6 +418,25 @@ done:
 	display_count++;
 
 	return 0;
+}
+
+/* Also used by connector probe failure, before the connector storage is freed. */
+static void sde_backlight_cleanup(struct sde_connector *c_conn)
+{
+	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI)
+		dsi_display_clone_detach(c_conn->display, &c_conn->base);
+	if (c_conn->cdev) {
+		backlight_cdev_unregister(c_conn->cdev);
+		c_conn->cdev = NULL;
+	}
+	if (c_conn->clone_cdev) {
+		thermal_cooling_device_unregister(c_conn->clone_cdev);
+		c_conn->clone_cdev = NULL;
+	}
+	if (c_conn->bl_device) {
+		backlight_device_unregister(c_conn->bl_device);
+		c_conn->bl_device = NULL;
+	}
 }
 
 int sde_connector_trigger_event(void *drm_connector,
@@ -818,12 +878,30 @@ static int _sde_connector_update_dimming_bl_lut(struct sde_connector *c_conn,
 	bl_config = &dsi_display->panel->bl_config;
 	bl_config->dimming_bl_lut = msm_property_get_blob(&c_conn->property_info,
 			&c_state->property_state, &sz, CONNECTOR_PROP_DIMMING_BL_LUT);
+	if (!c_conn->allow_bl_update) {
+		if (!c_conn->bl_update_pending)
+			c_conn->unset_bl_level = bl_config->bl_level;
+		c_conn->bl_update_pending = true;
+		return 0;
+	}
+	if (c_conn->bl_update_pending)
+		bl_config->bl_level = c_conn->unset_bl_level;
+	if (!c_conn->ops.set_backlight) {
+		c_conn->unset_bl_level = bl_config->bl_level;
+		c_conn->bl_update_pending = true;
+		return -EOPNOTSUPP;
+	}
 	rc = c_conn->ops.set_backlight(&c_conn->base,
 			dsi_display, bl_config->bl_level);
-	if (!rc)
+	if (!rc) {
 		c_conn->unset_bl_level = 0;
+		c_conn->bl_update_pending = false;
+	} else {
+		c_conn->unset_bl_level = bl_config->bl_level;
+		c_conn->bl_update_pending = true;
+	}
 
-	return 0;
+	return rc;
 }
 
 static int _sde_connector_update_dimming_ctrl(struct sde_connector *c_conn,
@@ -922,11 +1000,13 @@ static int _sde_connector_update_bl_scale(struct sde_connector *c_conn)
 			SV_BL_SCALE_CAP : c_conn->bl_scale_sv;
 
 	if (!c_conn->allow_bl_update) {
-		c_conn->unset_bl_level = bl_config->bl_level;
+		if (!c_conn->bl_update_pending)
+			c_conn->unset_bl_level = bl_config->bl_level;
+		c_conn->bl_update_pending = true;
 		return 0;
 	}
 
-	if (c_conn->unset_bl_level)
+	if (c_conn->bl_update_pending)
 		bl_config->bl_level = c_conn->unset_bl_level;
 
 	SDE_DEBUG("bl_scale = %u, bl_scale_sv = %u, bl_level = %u\n",
@@ -934,9 +1014,14 @@ static int _sde_connector_update_bl_scale(struct sde_connector *c_conn)
 		bl_config->bl_level);
 	rc = c_conn->ops.set_backlight(&c_conn->base,
 			dsi_display, bl_config->bl_level);
-	if (!rc)
+	if (!rc) {
 		sde_dimming_bl_notify(c_conn, bl_config);
-	c_conn->unset_bl_level = 0;
+		c_conn->unset_bl_level = 0;
+		c_conn->bl_update_pending = false;
+	} else {
+		c_conn->unset_bl_level = bl_config->bl_level;
+		c_conn->bl_update_pending = true;
+	}
 
 	return rc;
 }
@@ -1077,8 +1162,11 @@ static int _sde_connector_update_dirty_properties(
 	 * Special handling for postproc properties and
 	 * for updating backlight if any unset backlight level is present
 	 */
-	if (c_conn->bl_scale_dirty || c_conn->unset_bl_level) {
-		_sde_connector_update_bl_scale(c_conn);
+	if (c_conn->bl_scale_dirty || c_conn->bl_update_pending) {
+		int bl_rc = _sde_connector_update_bl_scale(c_conn);
+
+		if (bl_rc)
+			return bl_rc;
 		c_conn->bl_scale_dirty = false;
 	}
 
@@ -1241,16 +1329,17 @@ void sde_connector_helper_bridge_post_disable(struct drm_connector *connector)
 	c_conn->panel_dead = false;
 }
 
-void sde_connector_helper_bridge_enable(struct drm_connector *connector)
+int sde_connector_helper_bridge_enable(struct drm_connector *connector)
 {
 	struct sde_connector *c_conn = NULL;
 	struct dsi_display *display;
 	struct sde_kms *sde_kms;
+	int rc;
 
 	sde_kms = _sde_connector_get_kms(connector);
 	if (!sde_kms) {
 		SDE_ERROR("invalid kms\n");
-		return;
+		return -EINVAL;
 	}
 
 	c_conn = to_sde_connector(connector);
@@ -1263,16 +1352,37 @@ void sde_connector_helper_bridge_enable(struct drm_connector *connector)
 	 * first frame commit is received from the HW.
 	 */
 	if (display->panel->bl_config.bl_update ==
-				BL_UPDATE_DELAY_UNTIL_FIRST_FRAME)
-		sde_encoder_wait_for_event(c_conn->encoder,
+				BL_UPDATE_DELAY_UNTIL_FIRST_FRAME) {
+		rc = sde_encoder_wait_for_event(c_conn->encoder,
 				MSM_ENC_TX_COMPLETE);
+		if (rc)
+			return rc;
+	}
 	c_conn->allow_bl_update = true;
 
 	if (!sde_in_trusted_vm(sde_kms) && c_conn->bl_device && !display->poms_pending) {
+		/*
+		 * The framework may leave props.brightness at 0 across a
+		 * suspend/resume cycle when it drives brightness through
+		 * SurfaceControl. Restore the last nonzero user level so the
+		 * panel does not stay black after a wake.
+		 */
+		if (c_conn->bl_device->props.brightness == 0 &&
+				c_conn->bl_last_nonzero) {
+			SDE_DEBUG("restore backlight %u after enable\n",
+					c_conn->bl_last_nonzero);
+			c_conn->bl_device->props.brightness =
+					c_conn->bl_last_nonzero;
+		}
 		c_conn->bl_device->props.power = FB_BLANK_UNBLANK;
 		c_conn->bl_device->props.state &= ~BL_CORE_FBBLANK;
-		backlight_update_status(c_conn->bl_device);
+		rc = backlight_update_status(c_conn->bl_device);
+		if (rc) {
+			c_conn->allow_bl_update = false;
+			return rc;
+		}
 	}
+	return 0;
 }
 
 int sde_connector_clk_ctrl(struct drm_connector *connector, bool enable)
@@ -1311,6 +1421,15 @@ void sde_connector_destroy(struct drm_connector *connector)
 	/* cancel if any pending esd work */
 	sde_connector_schedule_status_work(connector, false);
 
+	/* Drain composer sysfs users before display-specific teardown. */
+	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI) {
+		struct dsi_display *display = c_conn->display;
+
+		if (display && display->panel)
+			dsi_panel_mi_esd_irq_release(display->panel);
+		dsi_display_clone_detach(c_conn->display, connector);
+	}
+
 	if (c_conn->ops.pre_destroy)
 		c_conn->ops.pre_destroy(connector, c_conn->display);
 
@@ -1325,12 +1444,7 @@ void sde_connector_destroy(struct drm_connector *connector)
 	if (c_conn->blob_ext_hdr)
 		drm_property_blob_put(c_conn->blob_ext_hdr);
 
-	if (c_conn->cdev)
-		backlight_cdev_unregister(c_conn->cdev);
-	if (c_conn->clone_cdev)
-		thermal_cooling_device_unregister(c_conn->clone_cdev);
-	if (c_conn->bl_device)
-		backlight_device_unregister(c_conn->bl_device);
+	sde_backlight_cleanup(c_conn);
 	drm_connector_unregister(connector);
 	mutex_destroy(&c_conn->lock);
 	sde_fence_deinit(c_conn->retire_fence);
@@ -2791,6 +2905,39 @@ static void _sde_connector_report_panel_dead(struct sde_connector *conn,
 			conn->base.base.id, conn->encoder->base.id);
 }
 
+void sde_connector_report_panel_cmd_error(struct drm_connector *connector, int error)
+{
+	struct sde_connector *conn;
+	struct dsi_display *display;
+	struct dsi_panel *panel;
+	int rc;
+
+	if (!connector || error >= 0)
+		return;
+	conn = to_sde_connector(connector);
+	if (conn->connector_type != DRM_MODE_CONNECTOR_DSI)
+		return;
+	display = conn->display;
+	if (!display || !display->panel)
+		return;
+	panel = display->panel;
+	mutex_lock(&panel->panel_lock);
+	if (!panel->panel_initialized || panel->mi.esd_teardown ||
+	    conn->panel_dead || atomic_read(&panel->esd_recovery_pending)) {
+		mutex_unlock(&panel->panel_lock);
+		return;
+	}
+	/* An actual failed DDIC/scan-window operation, not a fake GPIO event.
+	 * Publish the same real recovery obligation instead of logging success
+	 * or programming a rate after an incomplete timing transition.
+	 */
+	atomic_set(&panel->esd_recovery_pending, 1);
+	rc = dsi_panel_mi_esd_irq_ctrl(panel, false);
+	mutex_unlock(&panel->panel_lock);
+	SDE_ERROR("panel command/active-window failed: %d, ESD disable: %d\n", error, rc);
+	_sde_connector_report_panel_dead(conn, false);
+}
+
 static irqreturn_t sde_connector_esd_err_irq(int irq, void *data)
 {
 	struct sde_connector *c_conn = data;
@@ -2798,20 +2945,33 @@ static irqreturn_t sde_connector_esd_err_irq(int irq, void *data)
 	struct dsi_panel *panel = display->panel;
 	struct drm_event event;
 	int power_mode;
+	int rc, level;
 
 	mutex_lock(&panel->panel_lock);
-	dsi_panel_mi_esd_irq_ctrl(panel, false);
+	rc = dsi_panel_mi_esd_irq_ctrl(panel, false);
+	if (rc)
+		SDE_ERROR("panel ESD wake disable failed: %d\n", rc);
 	power_mode = panel->power_mode;
 	if (!dsi_panel_initialized(panel) || c_conn->panel_dead ||
+	    atomic_read(&panel->esd_recovery_pending) || panel->mi.esd_teardown ||
 	    (panel->mi.esd_ignore_in_doze &&
 	     (power_mode == SDE_MODE_DPMS_LP1 ||
 	      power_mode == SDE_MODE_DPMS_LP2))) {
 		mutex_unlock(&panel->panel_lock);
 		return IRQ_HANDLED;
 	}
+	/* Publish recovery before any observer can issue normal panel commands.
+	 * Real IRQs still cause recovery regardless of a delayed GPIO sample;
+	 * the raw level is diagnostic only, never a guessed ready/ESD filter.
+	 */
+	atomic_set(&panel->esd_recovery_pending, 1);
+	level = gpio_get_value_cansleep(irq == panel->mi.esd_irq_second ?
+			panel->mi.esd_gpio_second : panel->mi.esd_gpio);
 	mutex_unlock(&panel->panel_lock);
 
-	SDE_ERROR("%s panel error flag raised\n", display->display_type);
+	SDE_ERROR("%s panel error flag raised irq=%d line=%u gpio_raw=%d\n",
+			display->display_type, irq,
+			irq == panel->mi.esd_irq_second ? 1 : 0, level);
 
 	if (power_mode == SDE_MODE_DPMS_ON || power_mode == SDE_MODE_DPMS_LP1) {
 		_sde_connector_report_panel_dead(c_conn, false);
@@ -2827,7 +2987,7 @@ static irqreturn_t sde_connector_esd_err_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static void sde_connector_register_esd_irq(struct sde_connector *c_conn)
+static int sde_connector_register_esd_irq(struct sde_connector *c_conn)
 {
 	struct dsi_display *display = c_conn->display;
 	struct dsi_panel *panel;
@@ -2835,21 +2995,39 @@ static void sde_connector_register_esd_irq(struct sde_connector *c_conn)
 
 	if (c_conn->connector_type != DRM_MODE_CONNECTOR_DSI || !display ||
 	    !display->panel)
-		return;
+		return 0;
 
 	panel = display->panel;
 	if (!panel->mi.esd_irq)
-		return;
+		return 0;
+	if (panel->mi.esd_irq_registered || panel->mi.esd_irq_second_registered)
+		return -EBUSY;
 
-	irq_set_status_flags(panel->mi.esd_irq, IRQ_NOAUTOEN);
 	rc = devm_request_threaded_irq(c_conn->base.dev->dev, panel->mi.esd_irq,
 			NULL, sde_connector_esd_err_irq,
-			panel->mi.esd_irq_flags | IRQF_ONESHOT,
+			panel->mi.esd_irq_flags | IRQF_ONESHOT | IRQF_NO_AUTOEN,
 			"esd_err_irq", c_conn);
 	if (rc) {
 		SDE_ERROR("failed to request esd irq, rc=%d\n", rc);
-		panel->mi.esd_irq = 0;
+		return rc;
 	}
+	panel->mi.esd_irq_dev = c_conn->base.dev->dev;
+	panel->mi.esd_irq_data = c_conn;
+	panel->mi.esd_teardown = false;
+	panel->mi.esd_irq_registered = true;
+	if (panel->mi.esd_irq_second) {
+		rc = devm_request_threaded_irq(c_conn->base.dev->dev,
+				panel->mi.esd_irq_second, NULL, sde_connector_esd_err_irq,
+				panel->mi.esd_irq_flags_second | IRQF_ONESHOT | IRQF_NO_AUTOEN,
+				"esd_err_irq_second", c_conn);
+		if (rc) {
+			SDE_ERROR("failed to request second esd irq, rc=%d\n", rc);
+			dsi_panel_mi_esd_irq_release(panel);
+			return rc;
+		}
+		panel->mi.esd_irq_second_registered = true;
+	}
+	return 0;
 }
 
 const char *sde_conn_get_topology_name(struct drm_connector *conn,
@@ -3479,6 +3657,14 @@ struct drm_connector *sde_connector_init(struct drm_device *dev,
 		goto error_destroy_property;
 	}
 
+	if (connector_type == DRM_MODE_CONNECTOR_DSI) {
+		rc = dsi_display_clone_attach(display, &c_conn->base);
+		if (rc) {
+			SDE_ERROR("failed to attach brightness clone sysfs, rc=%d\n", rc);
+			goto error_destroy_property;
+		}
+	}
+
 	_sde_connector_lm_preference(c_conn, sde_kms,
 			display_info.display_type);
 
@@ -3488,7 +3674,9 @@ struct drm_connector *sde_connector_init(struct drm_device *dev,
 	INIT_DELAYED_WORK(&c_conn->status_work,
 			sde_connector_check_status_work);
 
-	sde_connector_register_esd_irq(c_conn);
+	rc = sde_connector_register_esd_irq(c_conn);
+	if (rc)
+		goto error_destroy_property;
 
 	return &c_conn->base;
 
@@ -3506,6 +3694,7 @@ error_destroy_property:
 
 	msm_property_destroy(&c_conn->property_info);
 error_cleanup_fence:
+	sde_backlight_cleanup(c_conn);
 	mutex_destroy(&c_conn->lock);
 	sde_fence_deinit(c_conn->retire_fence);
 error_cleanup_conn:

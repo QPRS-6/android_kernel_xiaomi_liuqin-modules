@@ -1502,6 +1502,10 @@ static void aw882xx_codec_remove(aw_snd_soc_codec_t *aw_codec)
 	struct aw882xx *aw882xx =
 		aw_componet_codec_ops.codec_get_drvdata(aw_codec);
 	aw_dev_info(aw882xx->dev, "enter");
+	cancel_delayed_work_sync(&aw882xx->start_work);
+	cancel_delayed_work_sync(&aw882xx->interrupt_work);
+	cancel_delayed_work_sync(&aw882xx->dc_work);
+	cancel_delayed_work_sync(&aw882xx->fw_work);
 	aw882xx_dev_deinit(aw882xx->aw_pa);
 	destroy_workqueue(aw882xx->work_queue);
 	aw882xx->work_queue = NULL;
@@ -1865,6 +1869,7 @@ static int aw882xx_interrupt_init(struct aw882xx *aw882xx)
 					gpio_to_irq(aw882xx->irq_gpio), ret);
 			return ret;
 		}
+		aw882xx->irq_requested = true;
 	} else {
 		aw_dev_info(aw882xx->dev, "gpio invalid");
 		/* disable interrupt */
@@ -2454,8 +2459,7 @@ static struct attribute_group aw882xx_attribute_group = {
 	.attrs = aw882xx_attributes,
 };
 
-static int aw882xx_i2c_probe(struct i2c_client *i2c,
-				const struct i2c_device_id *id)
+static int aw882xx_i2c_probe(struct i2c_client *i2c)
 {
 	int ret;
 	struct aw882xx *aw882xx = NULL;
@@ -2510,7 +2514,9 @@ static int aw882xx_i2c_probe(struct i2c_client *i2c,
 	aw882xx->widget_pos = -1;
 
 	/*aw882xx irq*/
-	aw882xx_interrupt_init(aw882xx);
+	ret = aw882xx_interrupt_init(aw882xx);
+	if (ret)
+		goto err_device;
 
 	/*codec register*/
 	ret = aw_componet_codec_register(aw882xx);
@@ -2519,7 +2525,7 @@ static int aw882xx_i2c_probe(struct i2c_client *i2c,
 #if IS_ENABLED(CONFIG_MIEV)
 		mievent_report(906001352,"PA detection exception",&i2c->dev);
 #endif
-		return ret;
+		goto err_irq;
 	}
 
 	/*create attr*/
@@ -2547,40 +2553,38 @@ static int aw882xx_i2c_probe(struct i2c_client *i2c,
 	return ret;
 err_sysfs:
 	aw_componet_codec_ops.unregister_codec(&i2c->dev);
+err_irq:
+	if (aw882xx->irq_requested) {
+		devm_free_irq(&i2c->dev, gpio_to_irq(aw882xx->irq_gpio), aw882xx);
+		aw882xx->irq_requested = false;
+	}
+err_device:
+	aw882xx_device_remove(aw882xx->aw_pa);
 	return ret;
 }
 
-static int aw882xx_i2c_remove(struct i2c_client *i2c)
+static void aw882xx_i2c_remove(struct i2c_client *i2c)
 {
 	struct aw882xx *aw882xx = i2c_get_clientdata(i2c);
 
 	aw_dev_info(aw882xx->dev, "enter");
 
 	/*rm irq*/
-	if (gpio_to_irq(aw882xx->irq_gpio))
+	if (aw882xx->irq_requested) {
 		devm_free_irq(&i2c->dev,
 			gpio_to_irq(aw882xx->irq_gpio),
 			aw882xx);
-
-	/*free gpio*/
-	if (gpio_is_valid(aw882xx->irq_gpio))
-		devm_gpio_free(&i2c->dev, aw882xx->irq_gpio);
-	if (gpio_is_valid(aw882xx->reset_gpio))
-		devm_gpio_free(&i2c->dev, aw882xx->reset_gpio);
-
-#ifndef CONFIG_TARGET_PRODUCT_ZIYI
-	if (gpio_is_valid(aw882xx->spksw_gpio))
-		devm_gpio_free(&i2c->dev, aw882xx->spksw_gpio);
-#endif
+		aw882xx->irq_requested = false;
+	}
+	/* GPIOs were devm-requested; retain them through codec teardown. */
 
 	/*rm attr node*/
 	sysfs_remove_group(&i2c->dev.kobj, &aw882xx_attribute_group);
 
-	/*free device resource */
-	aw882xx_device_remove(aw882xx->aw_pa);
-
 	/*unregister codec*/
 	aw882xx->codec_ops->unregister_codec(&i2c->dev);
+	/*free device resource after codec work has stopped */
+	aw882xx_device_remove(aw882xx->aw_pa);
 
 	/*remove device to total list*/
 	mutex_lock(&g_aw882xx_lock);
@@ -2592,8 +2596,6 @@ static int aw882xx_i2c_remove(struct i2c_client *i2c)
 		}
 	}
 	mutex_unlock(&g_aw882xx_lock);
-
-	return 0;
 
 }
 

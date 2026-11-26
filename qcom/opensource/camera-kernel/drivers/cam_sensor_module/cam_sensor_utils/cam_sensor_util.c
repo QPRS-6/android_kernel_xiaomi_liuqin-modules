@@ -12,6 +12,8 @@
 #include "cam_sensor_util.h"
 #include "cam_mem_mgr.h"
 #include "cam_res_mgr_api.h"
+#include <linux/pinctrl/consumer.h>
+#include <linux/delay.h>
 
 #define CAM_SENSOR_PINCTRL_STATE_SLEEP "cam_suspend"
 #define CAM_SENSOR_PINCTRL_STATE_DEFAULT "cam_default"
@@ -182,6 +184,7 @@ int32_t cam_sensor_handle_random_write(
 	struct list_head **list, uint32_t payload_count)
 {
 	struct i2c_settings_list  *i2c_list;
+	const struct i2c_random_wr_payload *payload;
 	int32_t rc = 0, cnt;
 
 	i2c_list = cam_sensor_get_i2c_ptr(i2c_reg_settings,
@@ -201,11 +204,17 @@ int32_t cam_sensor_handle_random_write(
 	i2c_list->i2c_settings.data_type =
 		cam_cmd_i2c_random_wr->header.data_type;
 
+	/*
+	 * The wire structure declares a one-element trailing array. Access the
+	 * validated payload run through a plain pointer so UBSAN array-bounds
+	 * does not reject the second and later records of a real sequence.
+	 */
+	payload = (const void *)cam_cmd_i2c_random_wr->random_wr_payload;
 	for (cnt = 0; cnt < payload_count; cnt++) {
 		i2c_list->i2c_settings.reg_setting[cnt].reg_addr =
-			cam_cmd_i2c_random_wr->random_wr_payload[cnt].reg_addr;
+			payload[cnt].reg_addr;
 		i2c_list->i2c_settings.reg_setting[cnt].reg_data =
-			cam_cmd_i2c_random_wr->random_wr_payload[cnt].reg_data;
+			payload[cnt].reg_data;
 		i2c_list->i2c_settings.reg_setting[cnt].data_mask = 0;
 	}
 	*offset = cnt;
@@ -221,6 +230,7 @@ static int32_t cam_sensor_handle_continuous_write(
 	struct list_head **list, uint32_t payload_count)
 {
 	struct i2c_settings_list *i2c_list;
+	const struct cam_cmd_read *data_read;
 	int32_t rc = 0, cnt;
 
 	i2c_list = cam_sensor_get_i2c_ptr(i2c_reg_settings,
@@ -251,11 +261,13 @@ static int32_t cam_sensor_handle_continuous_write(
 	i2c_list->i2c_settings.size =
 		payload_count;
 
+	/* Same trailing-array contract as the random-write payload. */
+	data_read = (const void *)cam_cmd_i2c_continuous_wr->data_read;
 	for (cnt = 0; cnt < payload_count; cnt++) {
 		i2c_list->i2c_settings.reg_setting[cnt].reg_addr =
 			cam_cmd_i2c_continuous_wr->reg_addr;
 		i2c_list->i2c_settings.reg_setting[cnt].reg_data =
-			cam_cmd_i2c_continuous_wr->data_read[cnt].reg_data;
+			data_read[cnt].reg_data;
 		i2c_list->i2c_settings.reg_setting[cnt].data_mask = 0;
 	}
 	*offset = cnt;
@@ -373,6 +385,7 @@ static int32_t cam_sensor_handle_random_read(
 	struct cam_buf_io_cfg *io_cfg, uint32_t payload_count)
 {
 	struct i2c_settings_list *i2c_list;
+	const struct cam_cmd_read *data_read;
 	int32_t rc = 0, cnt = 0;
 
 	i2c_list = cam_sensor_get_i2c_ptr(i2c_reg_settings,
@@ -400,9 +413,10 @@ static int32_t cam_sensor_handle_random_read(
 		i2c_list->i2c_settings.size =
 			payload_count;
 
+		data_read = (const void *)cmd_i2c_random_rd->data_read;
 		for (cnt = 0; cnt < payload_count; cnt++) {
 			i2c_list->i2c_settings.reg_setting[cnt].reg_addr =
-				cmd_i2c_random_rd->data_read[cnt].reg_data;
+				data_read[cnt].reg_data;
 		}
 		*offset = cnt;
 		*list = &(i2c_list->list);
@@ -1224,13 +1238,10 @@ int cam_sensor_util_request_gpio_table(
 					gpio_tbl[i].gpio,
 					gpio_tbl[i].flags, gpio_tbl[i].label);
 			if (rc) {
-				/*
-				 * After GPIO request fails, contine to
-				 * apply new gpios, outout a error message
-				 * for driver bringup debug
-				 */
 				CAM_ERR(CAM_SENSOR, "gpio %d:%s request fails",
 					gpio_tbl[i].gpio, gpio_tbl[i].label);
+				cam_res_mgr_gpio_free_arry(soc_info->dev, gpio_tbl, i);
+				return rc;
 			}
 		}
 	} else {
@@ -1280,271 +1291,114 @@ bool cam_sensor_util_check_gpio_is_shared(
 	return true;
 }
 
-static int32_t cam_sensor_validate(void *ptr, size_t remain_buf)
-{
-	struct common_header *cmm_hdr = (struct common_header *)ptr;
-	size_t validate_size = 0;
-
-	if (remain_buf < sizeof(struct common_header))
-		return -EINVAL;
-
-	if (cmm_hdr->cmd_type == CAMERA_SENSOR_CMD_TYPE_PWR_UP ||
-		cmm_hdr->cmd_type == CAMERA_SENSOR_CMD_TYPE_PWR_DOWN)
-		validate_size = sizeof(struct cam_cmd_power);
-	else if (cmm_hdr->cmd_type == CAMERA_SENSOR_CMD_TYPE_WAIT)
-		validate_size = sizeof(struct cam_cmd_unconditional_wait);
-
-	if (remain_buf < validate_size) {
-		CAM_ERR(CAM_SENSOR, "Invalid cmd_buf len %zu min %zu",
-			remain_buf, validate_size);
-		return -EINVAL;
-	}
-	return 0;
-}
-
 int32_t cam_sensor_update_power_settings(void *cmd_buf,
 	uint32_t cmd_length, struct cam_sensor_power_ctrl_t *power_info,
 	size_t cmd_buf_len)
 {
-	int32_t rc = 0, tot_size = 0, last_cmd_type = 0;
-	int32_t i = 0, pwr_up = 0, pwr_down = 0;
-	struct cam_sensor_power_setting *pwr_settings;
-	void *ptr = NULL, *scr;
-	struct common_header *cmm_hdr = NULL;
-	struct cam_cmd_power *pwr_cmd =
-		kzalloc(cmd_buf_len, GFP_KERNEL);
+	const size_t power_header = offsetof(struct cam_cmd_power, power_settings);
+	struct cam_sensor_power_setting *up, *down, *last = NULL;
+	size_t remaining = cmd_length;
+	uint16_t up_count = 0, down_count = 0;
+	uint8_t *snapshot, *ptr;
+	int rc = -EINVAL;
 
-	if (!pwr_cmd) {
-		CAM_DBG(CAM_SENSOR, "pwr_cmd memory allocation failed!");
+	if (!cmd_buf || !power_info || !cmd_length || cmd_length > cmd_buf_len)
+		return -EINVAL;
+
+	snapshot = kzalloc(cmd_length, GFP_KERNEL);
+	if (!snapshot)
 		return -ENOMEM;
-	}
-	memcpy(pwr_cmd, cmd_buf, cmd_buf_len);
-	ptr = pwr_cmd;
-	cmm_hdr = (struct common_header *)pwr_cmd;
+	memcpy(snapshot, cmd_buf, cmd_length);
 
-	if (!pwr_cmd || !cmd_length || cmd_buf_len < (size_t)cmd_length ||
-		cam_sensor_validate(pwr_cmd, cmd_buf_len)) {
-		CAM_ERR(CAM_SENSOR, "Invalid Args: pwr_cmd %pK, cmd_length: %d",
-			pwr_cmd, cmd_length);
-		rc = -EINVAL;
-		goto free_power_command;
-	}
-
-	memcpy(pwr_cmd, cmd_buf, sizeof(struct cam_cmd_power));
-
-	power_info->power_setting_size = 0;
-	power_info->power_setting =
-		kzalloc(sizeof(struct cam_sensor_power_setting) *
-			MAX_POWER_CONFIG, GFP_KERNEL);
-	if (!power_info->power_setting) {
+	up = kcalloc(MAX_POWER_CONFIG, sizeof(*up), GFP_KERNEL);
+	down = kcalloc(MAX_POWER_CONFIG, sizeof(*down), GFP_KERNEL);
+	if (!up || !down) {
 		rc = -ENOMEM;
-		goto free_power_command;
+		goto free_settings;
 	}
 
-	power_info->power_down_setting_size = 0;
-	power_info->power_down_setting =
-		kzalloc(sizeof(struct cam_sensor_power_setting) *
-			MAX_POWER_CONFIG, GFP_KERNEL);
-	if (!power_info->power_down_setting) {
-		kfree(power_info->power_setting);
-		power_info->power_setting = NULL;
-		power_info->power_setting_size = 0;
-		rc = -ENOMEM;
-		goto free_power_command;
-	}
+	ptr = snapshot;
+	while (remaining) {
+		const struct common_header *header = (const void *)ptr;
+		const struct cam_cmd_unconditional_wait *wait;
+		const struct cam_power_settings *entries;
+		const struct cam_cmd_power *cmd;
+		struct cam_sensor_power_setting *settings;
+		uint16_t *used;
+		size_t consumed;
+		uint32_t count, i;
 
-	while (tot_size < cmd_length) {
-		if (cam_sensor_validate(ptr, (cmd_length - tot_size))) {
-			rc = -EINVAL;
-			goto free_power_settings;
-		}
-		if (cmm_hdr->cmd_type ==
-			CAMERA_SENSOR_CMD_TYPE_PWR_UP) {
-			struct cam_cmd_power *pwr_up_cmd =
-				(struct cam_cmd_power *)ptr;
+		if (remaining < sizeof(*header))
+			goto invalid_command;
 
-			if ((U16_MAX - power_info->power_setting_size) <
-				pwr_up_cmd->count) {
-				CAM_ERR(CAM_SENSOR, "ERR: Overflow occurs");
-				rc = -EINVAL;
-				goto free_power_settings;
-			}
+		switch (header->cmd_type) {
+		case CAMERA_SENSOR_CMD_TYPE_WAIT:
+			wait = (const void *)ptr;
+			consumed = sizeof(*wait);
+			if (remaining < consumed)
+				goto invalid_command;
+			if (wait->op_code == CAMERA_SENSOR_WAIT_OP_SW_UCND && last)
+				last->delay += wait->delay;
+			break;
+		case CAMERA_SENSOR_CMD_TYPE_PWR_UP:
+		case CAMERA_SENSOR_CMD_TYPE_PWR_DOWN:
+			cmd = (const void *)ptr;
+			if (remaining < power_header)
+				goto invalid_command;
 
-			power_info->power_setting_size += pwr_up_cmd->count;
-			if ((power_info->power_setting_size > MAX_POWER_CONFIG)
-				|| (pwr_up_cmd->count >= SENSOR_SEQ_TYPE_MAX)) {
-				CAM_ERR(CAM_SENSOR,
-				"pwr_up setting size %d, pwr_cmd->count: %d",
-					power_info->power_setting_size,
-					pwr_up_cmd->count);
-				rc = -EINVAL;
-				goto free_power_settings;
-			}
-			scr = ptr + sizeof(struct cam_cmd_power);
-			tot_size = tot_size + sizeof(struct cam_cmd_power);
-
-			if (pwr_up_cmd->count == 0)
-				CAM_WARN(CAM_SENSOR, "pwr_up_size is zero");
-
-			for (i = 0; i < pwr_up_cmd->count; i++, pwr_up++) {
-				power_info->power_setting[pwr_up].seq_type =
-				pwr_up_cmd->power_settings[i].power_seq_type;
-				power_info->power_setting[pwr_up].config_val =
-				pwr_up_cmd->power_settings[i].config_val_low;
-				power_info->power_setting[pwr_up].delay = 0;
-				if (i) {
-					scr = scr +
-						sizeof(
-						struct cam_power_settings);
-					tot_size = tot_size +
-						sizeof(
-						struct cam_power_settings);
-				}
-				if (tot_size > cmd_length) {
-					CAM_ERR(CAM_SENSOR,
-						"Error: Cmd Buffer is wrong");
-					rc = -EINVAL;
-					goto free_power_settings;
-				}
-				CAM_DBG(CAM_SENSOR,
-				"Seq Type[%d]: %d Config_val: %ld", pwr_up,
-				power_info->power_setting[pwr_up].seq_type,
-				power_info->power_setting[pwr_up].config_val);
-			}
-			last_cmd_type = CAMERA_SENSOR_CMD_TYPE_PWR_UP;
-			ptr = (void *) scr;
-			cmm_hdr = (struct common_header *)ptr;
-		} else if (cmm_hdr->cmd_type == CAMERA_SENSOR_CMD_TYPE_WAIT) {
-			struct cam_cmd_unconditional_wait *wait_cmd =
-				(struct cam_cmd_unconditional_wait *)ptr;
-			if ((wait_cmd->op_code ==
-				CAMERA_SENSOR_WAIT_OP_SW_UCND) &&
-				(last_cmd_type ==
-				CAMERA_SENSOR_CMD_TYPE_PWR_UP)) {
-				if (pwr_up > 0) {
-					pwr_settings =
-					&power_info->power_setting[pwr_up - 1];
-					pwr_settings->delay +=
-						wait_cmd->delay;
-				} else {
-					CAM_ERR(CAM_SENSOR,
-					"Delay is expected only after valid power up setting");
-				}
-			} else if ((wait_cmd->op_code ==
-				CAMERA_SENSOR_WAIT_OP_SW_UCND) &&
-				(last_cmd_type ==
-				CAMERA_SENSOR_CMD_TYPE_PWR_DOWN)) {
-				if (pwr_down > 0) {
-					pwr_settings =
-					&power_info->power_down_setting[
-						pwr_down - 1];
-					pwr_settings->delay +=
-						wait_cmd->delay;
-				} else {
-					CAM_ERR(CAM_SENSOR,
-					"Delay is expected only after valid power up setting");
-				}
+			if (header->cmd_type == CAMERA_SENSOR_CMD_TYPE_PWR_UP) {
+				settings = up;
+				used = &up_count;
 			} else {
-				CAM_DBG(CAM_SENSOR, "Invalid op code: %d",
-					wait_cmd->op_code);
+				settings = down;
+				used = &down_count;
 			}
 
-			tot_size = tot_size +
-				sizeof(struct cam_cmd_unconditional_wait);
-			if (tot_size > cmd_length) {
-				CAM_ERR(CAM_SENSOR, "Command Buffer is wrong");
-				return -EINVAL;
+			count = cmd->count;
+			if (count >= SENSOR_SEQ_TYPE_MAX ||
+			    count > MAX_POWER_CONFIG - *used)
+				goto invalid_command;
+
+			/*
+			 * The wire format declares one trailing record. Keep that
+			 * minimum even for count == 0, and check all records before
+			 * reading through a pointer into the copied byte stream.
+			 */
+			consumed = power_header + max(count, 1U) * sizeof(*entries);
+			if (remaining < consumed)
+				goto invalid_command;
+
+			entries = (const void *)(ptr + power_header);
+			last = *used ? &settings[*used - 1] : NULL;
+			for (i = 0; i < count; i++) {
+				last = &settings[*used + i];
+				last->seq_type = entries[i].power_seq_type;
+				last->config_val = entries[i].config_val_low;
 			}
-			scr = (void *) (wait_cmd);
-			ptr = (void *)
-				(scr +
-				sizeof(struct cam_cmd_unconditional_wait));
-			CAM_DBG(CAM_SENSOR, "ptr: %pK sizeof: %d Next: %pK",
-				scr, (int32_t)sizeof(
-				struct cam_cmd_unconditional_wait), ptr);
-
-			cmm_hdr = (struct common_header *)ptr;
-		} else if (cmm_hdr->cmd_type ==
-			CAMERA_SENSOR_CMD_TYPE_PWR_DOWN) {
-			struct cam_cmd_power *pwr_dwn_cmd  =
-				(struct cam_cmd_power *)ptr;
-
-			scr = ptr + sizeof(struct cam_cmd_power);
-			tot_size = tot_size + sizeof(struct cam_cmd_power);
-			if ((U16_MAX - power_info->power_down_setting_size) <
-				pwr_dwn_cmd->count) {
-				CAM_ERR(CAM_SENSOR, "ERR: Overflow");
-				rc = -EINVAL;
-				goto free_power_settings;
-			}
-
-			power_info->power_down_setting_size += pwr_dwn_cmd->count;
-			if ((power_info->power_down_setting_size >
-				MAX_POWER_CONFIG) || (pwr_dwn_cmd->count >=
-				SENSOR_SEQ_TYPE_MAX)) {
-				CAM_ERR(CAM_SENSOR,
-				"pwr_down_setting_size %d, pwr_cmd->count: %d",
-					power_info->power_down_setting_size,
-					pwr_dwn_cmd->count);
-				rc = -EINVAL;
-				goto free_power_settings;
-			}
-
-			if (pwr_dwn_cmd->count == 0)
-				CAM_ERR(CAM_SENSOR, "pwr_down size is zero");
-
-			for (i = 0; i < pwr_dwn_cmd->count; i++, pwr_down++) {
-				pwr_settings =
-				&power_info->power_down_setting[pwr_down];
-				pwr_settings->seq_type =
-				pwr_dwn_cmd->power_settings[i].power_seq_type;
-				pwr_settings->config_val =
-				pwr_dwn_cmd->power_settings[i].config_val_low;
-				power_info->power_down_setting[pwr_down].delay
-					= 0;
-				if (i) {
-					scr = scr +
-						sizeof(
-						struct cam_power_settings);
-					tot_size =
-						tot_size +
-						sizeof(
-						struct cam_power_settings);
-				}
-				if (tot_size > cmd_length) {
-					CAM_ERR(CAM_SENSOR,
-						"Command Buffer is wrong");
-					rc = -EINVAL;
-					goto free_power_settings;
-				}
-				CAM_DBG(CAM_SENSOR,
-					"Seq Type[%d]: %d Config_val: %ld",
-					pwr_down, pwr_settings->seq_type,
-					pwr_settings->config_val);
-			}
-			last_cmd_type = CAMERA_SENSOR_CMD_TYPE_PWR_DOWN;
-			ptr = (void *) scr;
-			cmm_hdr = (struct common_header *)ptr;
-		} else {
-			CAM_ERR(CAM_SENSOR,
-				"Error: Un expected Header Type: %d",
-				cmm_hdr->cmd_type);
-			rc = -EINVAL;
-			goto free_power_settings;
+			*used += count;
+			break;
+		default:
+			goto invalid_command;
 		}
+
+		ptr += consumed;
+		remaining -= consumed;
 	}
 
-	goto free_power_command;
-free_power_settings:
-	kfree(power_info->power_down_setting);
-	kfree(power_info->power_setting);
-	power_info->power_down_setting = NULL;
-	power_info->power_setting = NULL;
-	power_info->power_down_setting_size = 0;
-	power_info->power_setting_size = 0;
-free_power_command:
-	kfree(pwr_cmd);
-	pwr_cmd = NULL;
+	power_info->power_setting = up;
+	power_info->power_setting_size = up_count;
+	power_info->power_down_setting = down;
+	power_info->power_down_setting_size = down_count;
+	kfree(snapshot);
+	return 0;
+
+invalid_command:
+	CAM_ERR(CAM_SENSOR, "Invalid power command, remaining bytes: %zu",
+		remaining);
+free_settings:
+	kfree(down);
+	kfree(up);
+	kfree(snapshot);
 	return rc;
 }
 

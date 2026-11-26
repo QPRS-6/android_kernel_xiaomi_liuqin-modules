@@ -11,6 +11,7 @@
 #include "msm_drv.h"
 #include "msm_mmu.h"
 #include "sde_dbg.h"
+#include "msm_firstcommit_diag.h"
 #include <linux/delay.h>
 
 #define GUARD_BYTES (BIT(8) - 1)
@@ -1200,6 +1201,8 @@ static int last_cmd_v1(struct sde_hw_ctl *ctl, enum sde_reg_dma_queue q,
 	struct sde_hw_blk_reg_map hw;
 	u32 val;
 	int rc;
+	static atomic_t diag_count = ATOMIC_INIT(0);
+	bool diag;
 
 	if (!ctl || ctl->idx >= CTL_MAX || q >= DMA_CTL_QUEUE_MAX) {
 		DRM_ERROR("ctl %pK q %d index %d\n", ctl, q,
@@ -1210,6 +1213,23 @@ static int last_cmd_v1(struct sde_hw_ctl *ctl, enum sde_reg_dma_queue q,
 	if (!last_cmd_buf_db[ctl->idx] || !last_cmd_buf_db[ctl->idx]->iova) {
 		DRM_ERROR("invalid last cmd buf for idx %d\n", ctl->idx);
 		return -EINVAL;
+	}
+
+	diag = msm_firstcommit_diag_take(&diag_count);
+	if (diag) {
+		struct sde_reg_dma_buffer *buf = last_cmd_buf_db[ctl->idx];
+		struct msm_gem_object *bo = to_msm_bo(buf->buf);
+		struct device *dev = msm_gem_get_aspace_device(buf->aspace);
+
+		pr_info("SDE_FIRSTCOMMIT regdma ctl=%u queue=%u mode=%u version=%x iova=%llx bo_flags=%x sg_nents=%u sg_orig=%u sg_dma=%llx sg_len=%u attached=%d coherent=%d\n",
+			ctl->idx, q, mode, reg_dma->caps->version, buf->iova,
+			bo->flags, bo->sgt ? bo->sgt->nents : 0,
+			bo->sgt ? bo->sgt->orig_nents : 0,
+			bo->sgt && bo->sgt->sgl ?
+			(unsigned long long)sg_dma_address(bo->sgt->sgl) : 0,
+			bo->sgt && bo->sgt->sgl ? sg_dma_len(bo->sgt->sgl) : 0,
+			buf->aspace ? buf->aspace->domain_attached : 0,
+			dev ? dev_is_dma_coherent(dev) : 0);
 	}
 
 	cfg.dma_buf = last_cmd_buf_db[ctl->idx];
@@ -1233,6 +1253,9 @@ static int last_cmd_v1(struct sde_hw_ctl *ctl, enum sde_reg_dma_queue q,
 	kick_off.dma_buf = last_cmd_buf_db[ctl->idx];
 	kick_off.feature = REG_DMA_FEATURES_MAX;
 	rc = kick_off_v1(&kick_off);
+	if (diag)
+		pr_info("SDE_FIRSTCOMMIT regdma kick_off ret=%d bytes=%u\n",
+				rc, kick_off.dma_buf->index);
 	if (rc) {
 		DRM_ERROR("kick off last cmd failed\n");
 		return rc;
@@ -1252,6 +1275,10 @@ static int last_cmd_v1(struct sde_hw_ctl *ctl, enum sde_reg_dma_queue q,
 		if (rc)
 			DRM_ERROR("poll wait failed %d val %x mask %x\n",
 			    rc, val, ctl_trigger_done_mask[ctl->idx][q]);
+		if (diag)
+			pr_info("SDE_FIRSTCOMMIT regdma poll ret=%d status=%x expected=%x error_status=%x\n",
+				rc, val, ctl_trigger_done_mask[ctl->idx][q],
+				readl(hw.base_off + hw.blk_off + reg_dma_intr_4_status_offset));
 		SDE_EVT32(SDE_EVTLOG_FUNC_EXIT, mode);
 	}
 

@@ -24,6 +24,7 @@
 #include "cam_tfe_csid_hw_intf.h"
 #include <dt-bindings/msm-camera.h>
 #include "cam_cpas_hw_intf.h"
+#include <linux/delay.h>
 
 /* Timeout value in msec */
 #define TFE_CSID_TIMEOUT                               1000

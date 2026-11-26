@@ -630,5 +630,5 @@ void msm_vidc_sort_table(struct msm_vidc_core *core)
 		sizeof(*core->dt->allowed_clks_tbl), cmp, NULL);
 	d_vpr_h("Updated allowed clock rates\n");
 	for (i = 0; i < core->dt->allowed_clks_tbl_size; i++)
-		d_vpr_h("    %d\n", core->dt->allowed_clks_tbl[i]);
+		d_vpr_h("    %u\n", core->dt->allowed_clks_tbl[i].clock_rate);
 }

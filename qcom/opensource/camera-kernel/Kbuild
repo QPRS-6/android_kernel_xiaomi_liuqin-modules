@@ -63,11 +63,22 @@ LINUXINCLUDE +=                                 \
 	-I$(CAMERA_KERNEL_ROOT)/include/uapi/camera \
 	-I$(CAMERA_KERNEL_ROOT)/
 # Optional include directories
+ifneq ($(SYNX_ROOT),)
+ccflags-y += -I$(SYNX_ROOT) -I$(SYNX_ROOT)/include
+ccflags-y += -DCONFIG_MSM_GLOBAL_SYNX_MODULE=1
+endif
 ccflags-$(CONFIG_MSM_GLOBAL_SYNX) += -I$(KERNEL_ROOT)/drivers/media/platform/msm/synx
 
 # After creating lists, add content of 'ccflags-m' variable to 'ccflags-y' one.
 ccflags-y += ${ccflags-m}
 ccflags-y += -I$(srctree)/drivers/misc/hwid/
+
+# The Qualcomm UAPI wire structs use one-element trailing arrays as legacy
+# flexible arrays (e.g. cam_cmd_power, cam_cmd_i2c_random_wr, ISP port tables).
+# Compile this module with the matching legacy semantics instead of the
+# kernel-wide C23 -fstrict-flex-arrays=3.  Fixed-size arrays >= 2 and every
+# other sanitizer/WERROR check remain enabled.
+ccflags-y += -fstrict-flex-arrays=1
 
 camera-y := \
 	drivers/cam_req_mgr/cam_req_mgr_core.o \
@@ -77,6 +88,7 @@ camera-y := \
 	drivers/cam_req_mgr/cam_req_mgr_workq.o \
 	drivers/cam_req_mgr/cam_req_mgr_timer.o \
 	drivers/cam_req_mgr/cam_req_mgr_debug.o \
+	drivers/cam_req_mgr/cam_subdev_node.o \
 	drivers/cam_utils/cam_soc_util.o \
 	drivers/cam_utils/cam_packet_util.o \
 	drivers/cam_utils/cam_debug_util.o \

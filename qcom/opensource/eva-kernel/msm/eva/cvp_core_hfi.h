@@ -12,6 +12,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_qos.h>
 #include <linux/spinlock.h>
+#include <linux/scatterlist.h>
 #include <linux/soc/qcom/msm_mmrm.h>
 #include "cvp_hfi_api.h"
 #include "cvp_hfi_helper.h"
@@ -201,6 +202,14 @@ struct cvp_hal_data {
 
 struct iris_resources {
 	struct msm_cvp_fw fw;
+	void *fw_mem;
+	size_t fw_mem_size;
+	bool fw_authenticated;
+	bool fw_dump_registered;
+	bool initialized;
+	bool qdss_mapped;
+	struct sg_table dsp_queue_sgt;
+	bool dsp_queue_mapped;
 };
 
 enum iris_hfi_state {

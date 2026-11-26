@@ -9,6 +9,7 @@
 #include <linux/slab.h>
 #include <linux/of_device.h>
 #include <linux/arch_topology.h>
+#include <linux/cpu.h>
 #include <sound/control.h>
 #include <sound/core.h>
 #include <sound/soc.h>
@@ -29,7 +30,10 @@
 struct snd_card_pdata {
 	struct kobject snd_card_kobj;
 	int card_status;
-}*snd_card_pdata;
+};
+
+static struct snd_card_pdata *snd_card_pdata;
+static DEFINE_MUTEX(snd_card_sysfs_lock);
 
 #define to_asoc_mach_common_pdata(kobj) \
 	container_of((kobj), struct msm_common_pdata, aud_dev_kobj)
@@ -77,48 +81,45 @@ struct chmap_pdata {
 };
 
 #define MAX_USR_INPUT 10
-#define MAX_CPU_CLUSTER 3 /*Silver, Gold, Prime*/
-
-static int qos_vote_status;
-static struct dev_pm_qos_request latency_pm_qos_req; /* pm_qos request */
-static unsigned int qos_client_active_cnt;
-static int cluster_first_cpu[MAX_CPU_CLUSTER] = {-1, };
-static struct dev_pm_qos_request *msm_audio_req = NULL;
-static bool kregister_pm_qos_latency_controls = false;
 #define MSM_LL_QOS_VALUE	300 /* time in us to ensure LPM doesn't go in C3/C4 */
 
 static ssize_t aud_dev_sysfs_store(struct kobject *kobj,
 		struct attribute *attr,
 		const char *buf, size_t count)
 {
-	ssize_t ret = -EINVAL;
 	struct msm_common_pdata *pdata = to_asoc_mach_common_pdata(kobj);
-	uint32_t pcm_id, state = 0;
+	char input[MAX_USR_INPUT + 1], *cursor = input, *token;
+	int values[2];
+	unsigned int n = 0;
+	ssize_t ret;
 
-	if (count > MAX_USR_INPUT) {
-		pr_err("%s: invalid string written", __func__);
-		goto done;
+	(void)attr;
+	if (!count || count > MAX_USR_INPUT || memchr(buf, '\0', count))
+		return -EINVAL;
+	memcpy(input, buf, count);
+	input[count] = '\0';
+	while ((token = strsep(&cursor, " \t\n"))) {
+		if (!*token)
+			continue;
+		if (n == ARRAY_SIZE(values) || kstrtoint(token, 10, &values[n]))
+			return -EINVAL;
+		n++;
 	}
+	if (n != ARRAY_SIZE(values) || values[0] < 0 ||
+	    (unsigned int)values[0] >= pdata->num_aud_devs ||
+	    values[1] < DEVICE_DISABLE || values[1] > DEVICE_ENABLE)
+		return -EINVAL;
 
-	sscanf(buf, "%d %d", &pcm_id, &state);
-
-	if ((pcm_id > pdata->num_aud_devs) || (pcm_id < 0)) {
-		pr_err("%s: invalid pcm id %d \n", __func__, pcm_id);
-		goto done;
+	mutex_lock(&pdata->state_lock);
+	if (!pdata->state_live) {
+		ret = -ENODEV;
+	} else {
+		pdata->aud_dev_state[values[0]] = values[1];
+		if (values[1] == DEVICE_ENABLE)
+			pdata->dsp_sessions_closed = 0;
+		ret = count;
 	}
-
-	if ((state > DEVICE_ENABLE) || (state < DEVICE_DISABLE)) {
-		pr_err("%s: invalid state %d \n", __func__, state);
-		goto done;
-	}
-	pr_debug("%s: pcm_id %d state %d \n", __func__, pcm_id, state);
-
-	pdata->aud_dev_state[pcm_id] = state;
-	if ( state == DEVICE_ENABLE && (pdata->dsp_sessions_closed != 0))
-		pdata->dsp_sessions_closed = 0;
-
-	ret = count;
-done:
+	mutex_unlock(&pdata->state_lock);
 	return ret;
 }
 
@@ -126,21 +127,39 @@ static const struct sysfs_ops aud_dev_sysfs_ops = {
 	.store = aud_dev_sysfs_store,
 };
 
-static struct kobj_type aud_dev_ktype = {
+static void aud_dev_release(struct kobject *kobj);
+
+static const struct kobj_type aud_dev_ktype = {
 	.sysfs_ops = &aud_dev_sysfs_ops,
+	.release = aud_dev_release,
 };
+
+static void aud_dev_release(struct kobject *kobj)
+{
+	struct msm_common_pdata *pdata = to_asoc_mach_common_pdata(kobj);
+	int i;
+
+	for (i = 0; i < MI2S_TDM_AUXPCM_MAX; i++)
+		of_node_put(pdata->mi2s_gpio_p[i]);
+	for (i = 0; i < MI2S_TDM_AUXPCM_MAX; i++)
+		mutex_destroy(&pdata->lock[i]);
+	mutex_destroy(&pdata->state_lock);
+	mutex_destroy(&pdata->qos_lock);
+	mutex_destroy(&pdata->hw_vote_lock);
+	kfree(pdata->aud_dev_state);
+	kfree(pdata);
+}
 
 static int aud_dev_sysfs_init(struct msm_common_pdata *pdata)
 {
 	int ret = 0;
 	char dir[10] = "aud_dev";
 
-	ret = kobject_init_and_add(&pdata->aud_dev_kobj, &aud_dev_ktype,
-		      kernel_kobj, dir);
+	ret = kobject_add(&pdata->aud_dev_kobj, kernel_kobj, "%s", dir);
 	if (ret < 0) {
-		 pr_err("%s: Failed to add kobject %s, err = %d\n",
-			  __func__, dir, ret);
-		 goto done;
+		pr_err("%s: Failed to add kobject %s, err = %d\n",
+		       __func__, dir, ret);
+		return ret;
 	}
 
 	ret = sysfs_create_file(&pdata->aud_dev_kobj, &device_state_attr);
@@ -153,36 +172,65 @@ static int aud_dev_sysfs_init(struct msm_common_pdata *pdata)
 	return ret;
 
 fail_create_file:
-	kobject_put(&pdata->aud_dev_kobj);
-done:
+	kobject_del(&pdata->aud_dev_kobj);
 	return ret;
 }
 
 int snd_card_notify_user(snd_card_status_t card_status)
 {
-	snd_card_pdata->card_status = card_status;
-	sysfs_notify(&snd_card_pdata->snd_card_kobj, NULL, "card_state");
-	return 0;
+	int ret = 0;
+
+	if (card_status != SND_CARD_STATUS_OFFLINE && card_status != SND_CARD_STATUS_ONLINE)
+		return -EINVAL;
+	mutex_lock(&snd_card_sysfs_lock);
+	if (!snd_card_pdata) {
+		ret = -ENODEV;
+	} else {
+		WRITE_ONCE(snd_card_pdata->card_status, card_status);
+		sysfs_notify(&snd_card_pdata->snd_card_kobj, NULL, "card_state");
+	}
+	mutex_unlock(&snd_card_sysfs_lock);
+	return ret;
 }
 
 int snd_card_set_card_status(snd_card_status_t card_status)
 {
-	snd_card_pdata->card_status = card_status;
-	return 0;
+	int ret = 0;
+
+	if (card_status != SND_CARD_STATUS_OFFLINE && card_status != SND_CARD_STATUS_ONLINE)
+		return -EINVAL;
+	mutex_lock(&snd_card_sysfs_lock);
+	if (!snd_card_pdata)
+		ret = -ENODEV;
+	else
+		WRITE_ONCE(snd_card_pdata->card_status, card_status);
+	mutex_unlock(&snd_card_sysfs_lock);
+	return ret;
 }
 
 static ssize_t snd_card_sysfs_show(struct kobject *kobj,
 		struct attribute *attr, char *buf)
 {
-	return snprintf(buf, BUF_SZ, "%d", snd_card_pdata->card_status);
+	struct snd_card_pdata *pdata = container_of(kobj, struct snd_card_pdata, snd_card_kobj);
+
+	(void)attr;
+	return snprintf(buf, BUF_SZ, "%d", READ_ONCE(pdata->card_status));
 }
 
 static ssize_t snd_card_sysfs_store(struct kobject *kobj,
 		struct attribute *attr, const char *buf, size_t count)
 {
-	sscanf(buf, "%d", &snd_card_pdata->card_status);
-	sysfs_notify(&snd_card_pdata->snd_card_kobj, NULL, "card_state");
-	return 0;
+	struct snd_card_pdata *pdata = container_of(kobj, struct snd_card_pdata, snd_card_kobj);
+	int status;
+
+	(void)attr;
+	if (!count || count > MAX_USR_INPUT || memchr(buf, '\0', count) ||
+	    kstrtoint(buf, 10, &status) ||
+	    (status != SND_CARD_STATUS_OFFLINE && status != SND_CARD_STATUS_ONLINE))
+		return -EINVAL;
+	WRITE_ONCE(pdata->card_status, status);
+	sysfs_notify(kobj, NULL, "card_state");
+	return count;
 }
 
 static const struct sysfs_ops snd_card_sysfs_ops = {
@@ -190,42 +238,78 @@ static const struct sysfs_ops snd_card_sysfs_ops = {
 	.store = snd_card_sysfs_store,
 };
 
-static struct kobj_type snd_card_ktype = {
+static void snd_card_sysfs_release(struct kobject *kobj)
+{
+	kfree(container_of(kobj, struct snd_card_pdata, snd_card_kobj));
+}
+
+static const struct kobj_type snd_card_ktype = {
 	.sysfs_ops = &snd_card_sysfs_ops,
+	.release = snd_card_sysfs_release,
 };
 
 int snd_card_sysfs_init(void)
 {
 	int ret = 0;
 	char dir[DIR_SZ] = "snd_card";
+	struct snd_card_pdata *pdata;
 
-	snd_card_pdata = kcalloc(1, sizeof(struct snd_card_pdata), GFP_KERNEL);
-	ret = kobject_init_and_add(&snd_card_pdata->snd_card_kobj, &snd_card_ktype,
+	mutex_lock(&snd_card_sysfs_lock);
+	if (snd_card_pdata)
+		goto done;
+	pdata = kcalloc(1, sizeof(*pdata), GFP_KERNEL);
+	if (!pdata) {
+		ret = -ENOMEM;
+		goto done;
+	}
+	ret = kobject_init_and_add(&pdata->snd_card_kobj, &snd_card_ktype,
 		kernel_kobj, dir);
 	if (ret < 0) {
 		pr_err("%s: Failed to add kobject %s, err = %d\n",
 			__func__, dir, ret);
-		goto done;
+		goto put_kobject;
 	}
 
-	ret = sysfs_create_file(&snd_card_pdata->snd_card_kobj, &card_state_attr);
+	ret = sysfs_create_file(&pdata->snd_card_kobj, &card_state_attr);
 	if (ret < 0) {
 		pr_err("%s: Failed to add snd_card sysfs entry to %s\n",
 			__func__, dir);
-		goto fail_create_file;
+		kobject_del(&pdata->snd_card_kobj);
+		goto put_kobject;
 	}
 
-	return ret;
-
-fail_create_file:
-	kobject_put(&snd_card_pdata->snd_card_kobj);
+	snd_card_pdata = pdata;
+	goto done;
+put_kobject:
+	kobject_put(&pdata->snd_card_kobj);
 done:
+	mutex_unlock(&snd_card_sysfs_lock);
 	return ret;
+}
+
+void snd_card_sysfs_deinit(void)
+{
+	struct snd_card_pdata *pdata;
+
+	mutex_lock(&snd_card_sysfs_lock);
+	pdata = snd_card_pdata;
+	snd_card_pdata = NULL;
+	if (pdata) {
+		sysfs_remove_file(&pdata->snd_card_kobj, &card_state_attr);
+		kobject_del(&pdata->snd_card_kobj);
+		kobject_put(&pdata->snd_card_kobj);
+	}
+	mutex_unlock(&snd_card_sysfs_lock);
 }
 
 static void check_userspace_service_state(struct snd_soc_pcm_runtime *rtd,
 						struct msm_common_pdata *pdata)
 {
+	if (rtd->num >= pdata->num_aud_devs)
+		return;
+	mutex_lock(&pdata->state_lock);
+	if (!pdata->state_live)
+		goto done;
 	dev_info(rtd->card->dev,"%s: pcm_id %d state %d\n", __func__,
 				rtd->num, pdata->aud_dev_state[rtd->num]);
 
@@ -242,6 +326,8 @@ static void check_userspace_service_state(struct snd_soc_pcm_runtime *rtd,
 		/*Reset the state as sysfs node wont be triggred*/
 		pdata->aud_dev_state[rtd->num] = 0;
 	}
+done:
+	mutex_unlock(&pdata->state_lock);
 }
 
 static int get_mi2s_tdm_auxpcm_intf_index(const char *stream_name)
@@ -356,23 +442,24 @@ int mi2s_tdm_hw_vote_req(struct msm_common_pdata *pdata, int enable)
 	pr_debug("%s: lpass audio hw vote for fractional sample rate enable: %d\n",
 				__func__, enable);
 
+	mutex_lock(&pdata->hw_vote_lock);
 	if (enable) {
 		if (atomic_read(&pdata->lpass_audio_hw_vote_ref_cnt) == 0) {
 			ret = digital_cdc_rsc_mgr_hw_vote_enable(pdata->lpass_audio_hw_vote, NULL);
 			if (ret < 0) {
 				pr_err("%s lpass audio hw vote enable failed %d\n",
 					__func__, ret);
-					return ret;
-				}
+				goto done;
 			}
+		}
 		atomic_inc(&pdata->lpass_audio_hw_vote_ref_cnt);
 	} else {
-		atomic_dec(&pdata->lpass_audio_hw_vote_ref_cnt);
-		if (atomic_read(&pdata->lpass_audio_hw_vote_ref_cnt) == 0)
+		if (atomic_read(&pdata->lpass_audio_hw_vote_ref_cnt) > 0 &&
+		    atomic_dec_and_test(&pdata->lpass_audio_hw_vote_ref_cnt))
 			digital_cdc_rsc_mgr_hw_vote_disable(pdata->lpass_audio_hw_vote, NULL);
-		else if (atomic_read(&pdata->lpass_audio_hw_vote_ref_cnt) < 0)
-			atomic_set(&pdata->lpass_audio_hw_vote_ref_cnt, 0);
 	}
+done:
+	mutex_unlock(&pdata->hw_vote_lock);
 	return ret;
 }
 
@@ -425,6 +512,7 @@ int msm_common_snd_hw_params(struct snd_pcm_substream *substream,
 							__func__, ret);
 						goto done;
 					}
+					pdata->hw_vote_active[index] = true;
 				}
 				pr_debug("%s: clk_id :%d clk freq %d\n", __func__,
 					intf_clk_cfg.clk_id, intf_clk_cfg.clk_freq_in_hz);
@@ -432,6 +520,10 @@ int msm_common_snd_hw_params(struct snd_pcm_substream *substream,
 				if (ret < 0) {
 					pr_err("%s: prm lpass tdm clk cfg set failed ret %d\n",
 						__func__, ret);
+					if (pdata->hw_vote_active[index]) {
+						mi2s_tdm_hw_vote_req(pdata, 0);
+						pdata->hw_vote_active[index] = false;
+					}
 					goto done;
 				}
 			} else if ((strnstr(stream_name, "MI2S", strlen(stream_name)))) {
@@ -468,6 +560,7 @@ int msm_common_snd_hw_params(struct snd_pcm_substream *substream,
 						__func__, ret);
 						goto done;
 					}
+					pdata->hw_vote_active[index] = true;
 				}
 				pr_debug("%s: mi2s clk_id :%d clk freq %d\n", __func__,
 					intf_clk_cfg.clk_id, intf_clk_cfg.clk_freq_in_hz);
@@ -475,6 +568,10 @@ int msm_common_snd_hw_params(struct snd_pcm_substream *substream,
 				if (ret < 0) {
 					pr_err("%s: prm lpass mi2s clk cfg set failed ret %d\n",
 						__func__, ret);
+					if (pdata->hw_vote_active[index]) {
+						mi2s_tdm_hw_vote_req(pdata, 0);
+						pdata->hw_vote_active[index] = false;
+					}
 					goto done;
 				}
 			} else {
@@ -534,11 +631,9 @@ void msm_common_snd_shutdown(struct snd_pcm_substream *substream)
 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
 	struct snd_soc_card *card = rtd->card;
 	struct msm_common_pdata *pdata = msm_common_get_pdata(card);
-	struct snd_pcm_runtime *runtime = substream->runtime;
 	const char *stream_name = rtd->dai_link->stream_name;
 	int index = get_mi2s_tdm_auxpcm_intf_index(stream_name);
 	struct clk_cfg intf_clk_cfg;
-	unsigned int rate = runtime->rate;
 
 	memset(&intf_clk_cfg, 0, sizeof(struct clk_cfg));
 	pr_debug("%s(): substream = %s  stream = %d\n", __func__,
@@ -578,9 +673,9 @@ void msm_common_snd_shutdown(struct snd_pcm_substream *substream)
 					__func__, stream_name);
 			}
 
-			if (pdata->is_audio_hw_vote_required[index]  &&
-				is_fractional_sample_rate(rate)) {
+			if (pdata->hw_vote_active[index]) {
 				ret = mi2s_tdm_hw_vote_req(pdata, 0);
+				pdata->hw_vote_active[index] = false;
 			}
 		} else if (atomic_read(&pdata->lpass_intf_clk_ref_cnt[index]) < 0) {
 			atomic_set(&pdata->lpass_intf_clk_ref_cnt[index], 0);
@@ -603,66 +698,63 @@ void msm_common_snd_shutdown(struct snd_pcm_substream *substream)
 	}
 }
 
-static void msm_audio_add_qos_request(void)
+static void msm_audio_remove_qos_request(struct msm_common_pdata *pdata)
 {
-	int num_req = 0;
-	int cpu = 0;
-	int ret = 0;
-	int cid, prev_cid = -1;
-	int cluster_num = 0;
-	cpumask_t* cluster_cpu_mask = NULL;
+	unsigned int i;
+	int ret;
 
-	msm_audio_req = kcalloc(num_possible_cpus(),
-			sizeof(struct dev_pm_qos_request), GFP_KERNEL);
-	if (!msm_audio_req)
-		return;
-
-	for_each_cpu(cpu, cpu_possible_mask) {
-		cid = topology_cluster_id(cpu);
-		if(cid != prev_cid) {
-			cluster_first_cpu[cluster_num++] = cpu;
-			prev_cid = cid;
+	mutex_lock(&pdata->qos_lock);
+	for (i = 0; i < MSM_AUDIO_QOS_CORES; i++) {
+		if (dev_pm_qos_request_active(&pdata->audio_qos_req[i])) {
+			ret = dev_pm_qos_remove_request(&pdata->audio_qos_req[i]);
+			if (ret < 0)
+				pr_err("%s: remove latency request failed: %d\n", __func__, ret);
+		}
+		if (pdata->audio_qos_dev[i]) {
+			put_device(pdata->audio_qos_dev[i]);
+			pdata->audio_qos_dev[i] = NULL;
 		}
 	}
-
-	/* Pick the first cluster as it represents the Silver cluster. */
-	cluster_cpu_mask = topology_core_cpumask(cluster_first_cpu[0]);
-
-	for_each_cpu(cpu, cluster_cpu_mask) {
-		ret = dev_pm_qos_add_request(get_cpu_device(cpu),
-				&msm_audio_req[cpu],
-				DEV_PM_QOS_RESUME_LATENCY,
-				PM_QOS_CPU_LATENCY_DEFAULT_VALUE);
-		if (ret < 0)
-			pr_err("%s error (%d) adding resume latency to cpu %d.\n",
-                                                __func__, ret, cpu);
-		pr_debug("%s set cpu affinity to logical core %d.\n", __func__, cpu);
-
-		/* Limit the request to 2 silver cpu cores. */
-		if (++num_req == 2)
-			break;
-	}
+	pdata->num_qos_requests = 0;
+	pdata->qos_client_active_cnt = 0;
+	pdata->pm_qos_controls_registered = false;
+	mutex_unlock(&pdata->qos_lock);
 }
 
-static void msm_audio_remove_qos_request(void)
+static int msm_audio_add_qos_request(struct msm_common_pdata *pdata)
 {
-	int cpu = 0;
-	int ret = 0;
-	cpumask_t* cluster_cpu_mask = NULL;
+	unsigned long min_capacity = ULONG_MAX;
+	struct device *cpu_dev;
+	unsigned int i;
+	int cpu, ret;
 
-	cluster_cpu_mask = topology_core_cpumask(cluster_first_cpu[0]);
-
-	if (msm_audio_req) {
-		for_each_cpu(cpu, cluster_cpu_mask) {
-			ret = dev_pm_qos_remove_request(
-					&msm_audio_req[cpu]);
-			if (ret < 0)
-				pr_err("%s error (%d) removing request from cpu %d.\n",
-							__func__, ret, cpu);
-			pr_debug("%s remove cpu affinity of core %d.\n", __func__, cpu);
-		}
-		kfree(msm_audio_req);
+	/* Capacity, not cluster numbering/order, identifies the Silver cores.
+	 * Requests are dense and bounded even with sparse logical CPU IDs.
+	 */
+	for_each_cpu(cpu, cpu_possible_mask) {
+		if (get_cpu_device(cpu))
+			min_capacity = min(min_capacity, topology_get_cpu_scale(cpu));
 	}
+	if (min_capacity == ULONG_MAX)
+		return -ENODEV;
+
+	for_each_cpu(cpu, cpu_possible_mask) {
+		cpu_dev = get_cpu_device(cpu);
+		if (!cpu_dev || topology_get_cpu_scale(cpu) != min_capacity)
+			continue;
+		i = pdata->num_qos_requests;
+		pdata->audio_qos_dev[i] = get_device(cpu_dev);
+		ret = dev_pm_qos_add_request(cpu_dev, &pdata->audio_qos_req[i],
+				DEV_PM_QOS_RESUME_LATENCY, PM_QOS_CPU_LATENCY_DEFAULT_VALUE);
+		if (ret < 0) {
+			pr_err("%s: add latency request for cpu %d failed: %d\n", __func__, cpu, ret);
+			msm_audio_remove_qos_request(pdata);
+			return ret;
+		}
+		if (++pdata->num_qos_requests == MSM_AUDIO_QOS_CORES)
+			break;
+	}
+	return 0;
 }
 
 int msm_common_snd_init(struct platform_device *pdev, struct snd_soc_card *card)
@@ -672,6 +764,8 @@ int msm_common_snd_init(struct platform_device *pdev, struct snd_soc_card *card)
 	uint32_t val_array[MI2S_TDM_AUXPCM_MAX] = {0};
 	struct clk *lpass_audio_hw_vote = NULL;
 
+	if (!card->num_links || msm_common_get_pdata(card))
+		return -EINVAL;
 	common_pdata = kcalloc(1, sizeof(struct msm_common_pdata), GFP_KERNEL);
 	if (!common_pdata)
 		return -ENOMEM;
@@ -679,7 +773,14 @@ int msm_common_snd_init(struct platform_device *pdev, struct snd_soc_card *card)
 	for (count = 0; count < MI2S_TDM_AUXPCM_MAX; count++) {
 		mutex_init(&common_pdata->lock[count]);
 		atomic_set(&common_pdata->mi2s_gpio_ref_cnt[count], 0);
+		atomic_set(&common_pdata->lpass_intf_clk_ref_cnt[count], 0);
 	}
+	mutex_init(&common_pdata->state_lock);
+	mutex_init(&common_pdata->qos_lock);
+	mutex_init(&common_pdata->hw_vote_lock);
+	atomic_set(&common_pdata->lpass_audio_hw_vote_ref_cnt, 0);
+	/* One owner reference from here, including all failed init paths. */
+	kobject_init(&common_pdata->aud_dev_kobj, &aud_dev_ktype);
 
 	ret = of_property_read_u32(pdev->dev.of_node, "qcom,tdm-max-slots",
 				&common_pdata->tdm_max_slots);
@@ -695,13 +796,12 @@ int msm_common_snd_init(struct platform_device *pdev, struct snd_soc_card *card)
 	}
 
 	/* Register LPASS audio hw vote */
-	lpass_audio_hw_vote = devm_clk_get(&pdev->dev, "lpass_audio_hw_vote");
+	lpass_audio_hw_vote = devm_clk_get_optional(&pdev->dev, "lpass_audio_hw_vote");
 	if (IS_ERR(lpass_audio_hw_vote)) {
 		ret = PTR_ERR(lpass_audio_hw_vote);
 		dev_dbg(&pdev->dev, "%s: clk get %s failed %d\n",
 			__func__, "lpass_audio_hw_vote", ret);
-		lpass_audio_hw_vote = NULL;
-		ret = 0;
+		goto put_pdata;
 	}
 	common_pdata->lpass_audio_hw_vote = lpass_audio_hw_vote;
 
@@ -762,33 +862,61 @@ int msm_common_snd_init(struct platform_device *pdev, struct snd_soc_card *card)
 			"qcom,quin-mi2s-gpios", 0);
 	common_pdata->mi2s_gpio_p[SEN_MI2S_TDM_AUXPCM] = of_parse_phandle(pdev->dev.of_node,
 			"qcom,sen-mi2s-gpios", 0);
-	common_pdata->aud_dev_state = devm_kcalloc(&pdev->dev, card->num_links,
+	common_pdata->aud_dev_state = kcalloc(card->num_links,
 						sizeof(uint8_t), GFP_KERNEL);
+	if (!common_pdata->aud_dev_state) {
+		ret = -ENOMEM;
+		goto put_pdata;
+	}
 	dev_info(&pdev->dev, "num_links %d \n", card->num_links);
 	common_pdata->num_aud_devs = card->num_links;
 
-	aud_dev_sysfs_init(common_pdata);
+	ret = msm_audio_add_qos_request(common_pdata);
+	if (ret)
+		goto put_pdata;
+	common_pdata->state_live = true;
+	ret = aud_dev_sysfs_init(common_pdata);
+	if (ret)
+		goto remove_qos;
 
 	msm_common_set_pdata(card, common_pdata);
-
-    /* Add QoS request for audio tasks */
-	msm_audio_add_qos_request();
-
 	return 0;
+remove_qos:
+	common_pdata->state_live = false;
+	msm_audio_remove_qos_request(common_pdata);
+put_pdata:
+	kobject_put(&common_pdata->aud_dev_kobj);
+	return ret;
 };
 
 void msm_common_snd_deinit(struct msm_common_pdata *common_pdata)
 {
-	int count;
-
 	if (!common_pdata)
 		return;
 
-	msm_audio_remove_qos_request();
-
-	for (count = 0; count < MI2S_TDM_AUXPCM_MAX; count++) {
-		mutex_destroy(&common_pdata->lock[count]);
+	/* Card unregister has already drained PCM and mixer callbacks. */
+	mutex_lock(&common_pdata->state_lock);
+	if (common_pdata->deinitialized) {
+		mutex_unlock(&common_pdata->state_lock);
+		return;
 	}
+	common_pdata->deinitialized = true;
+	common_pdata->state_live = false;
+	mutex_unlock(&common_pdata->state_lock);
+	/* Drain sysfs stores before the final release destroys locks/state. */
+	sysfs_remove_file(&common_pdata->aud_dev_kobj, &device_state_attr);
+	kobject_del(&common_pdata->aud_dev_kobj);
+	msm_audio_remove_qos_request(common_pdata);
+	/* No runtime callback remains. Balance a vote retained through an
+	 * aborted stream/DSP shutdown without touching another card's vote.
+	 */
+	mutex_lock(&common_pdata->hw_vote_lock);
+	if (atomic_read(&common_pdata->lpass_audio_hw_vote_ref_cnt) > 0) {
+		digital_cdc_rsc_mgr_hw_vote_disable(common_pdata->lpass_audio_hw_vote, NULL);
+		atomic_set(&common_pdata->lpass_audio_hw_vote_ref_cnt, 0);
+	}
+	mutex_unlock(&common_pdata->hw_vote_lock);
+	kobject_put(&common_pdata->aud_dev_kobj);
 }
 
 int msm_channel_map_info(struct snd_kcontrol *kcontrol,
@@ -803,8 +931,7 @@ int msm_channel_map_info(struct snd_kcontrol *kcontrol,
 int msm_channel_map_get(struct snd_kcontrol *kcontrol,
 			struct snd_ctl_elem_value *ucontrol)
 {
-	struct chmap_pdata *kctl_pdata =
-			(struct chmap_pdata *)kcontrol->private_data;
+	struct chmap_pdata *kctl_pdata = snd_kcontrol_chip(kcontrol);
 	struct snd_soc_dai *codec_dai = NULL;
 	int backend_id = 0;
 	uint32_t rx_ch[MAX_PORT] = {0}, tx_ch[MAX_PORT] = {0};
@@ -933,61 +1060,77 @@ void msm_common_get_backend_name(const char *stream_name, char **backend_name)
 	strlcpy(*backend_name, arg, ARRAY_SZ);
 }
 
-static void msm_audio_update_qos_request(u32 latency)
+static int msm_audio_update_qos_request(struct msm_common_pdata *pdata, u32 latency)
 {
-	int cpu = 0;
-	int ret = -1;
-	int num_req = 0;
-	cpumask_t* cluster_cpu_mask = NULL;
+	unsigned int i;
+	int ret;
+	u32 old_latency = pdata->qos_client_active_cnt ? MSM_LL_QOS_VALUE :
+		PM_QOS_CPU_LATENCY_DEFAULT_VALUE;
 
-	cluster_cpu_mask = topology_core_cpumask(cluster_first_cpu[0]);
-
-	if (msm_audio_req) {
-		for_each_cpu(cpu, cluster_cpu_mask) {
-			ret = dev_pm_qos_update_request(
-					&msm_audio_req[cpu], latency);
-			if (1 == ret ) {
-				pr_debug("%s: updated latency of core %d to %u.\n",
-								__func__, cpu, latency);
-			} else if (0 == ret) {
-				pr_debug("%s: latency of core %d not changed. latency %u.\n",
-								__func__, cpu, latency);
-			} else {
-				pr_err("%s: failed to update latency of core %d, error %d \n",
-								__func__, cpu, ret);
-			}
-			/* Limit the request to 2 Silver CPU cores. */
-			if (++num_req == 2)
-				break;
+	for (i = 0; i < pdata->num_qos_requests; i++) {
+		if (!dev_pm_qos_request_active(&pdata->audio_qos_req[i])) {
+			ret = -ENODEV;
+			goto rollback;
 		}
+		ret = dev_pm_qos_update_request(&pdata->audio_qos_req[i], latency);
+		if (ret < 0)
+			goto rollback;
 	}
+	return 0;
+rollback:
+	while (i) {
+		i--;
+		dev_pm_qos_update_request(&pdata->audio_qos_req[i], old_latency);
+	}
+	return ret;
 }
 
 static int msm_qos_ctl_put(struct snd_kcontrol *kcontrol,
 		struct snd_ctl_elem_value *ucontrol)
 {
-	qos_vote_status = ucontrol->value.enumerated.item[0];
-	if (qos_vote_status) {
-		if (dev_pm_qos_request_active(&latency_pm_qos_req))
-			dev_pm_qos_remove_request(&latency_pm_qos_req);
+	struct msm_common_pdata *pdata = snd_kcontrol_chip(kcontrol);
+	unsigned int enable = ucontrol->value.enumerated.item[0];
+	int ret = 0;
 
-		qos_client_active_cnt++;
-		if (qos_client_active_cnt == 1)
-			msm_audio_update_qos_request(MSM_LL_QOS_VALUE);
-	} else {
-		if (qos_client_active_cnt > 0)
-			qos_client_active_cnt--;
-		if (qos_client_active_cnt == 0)
-			msm_audio_update_qos_request(PM_QOS_CPU_LATENCY_DEFAULT_VALUE);
+	if (!pdata)
+		return -ENODEV;
+	if (enable > 1)
+		return -EINVAL;
+	mutex_lock(&pdata->qos_lock);
+	if (!pdata->num_qos_requests) {
+		ret = -ENODEV;
+		goto done;
 	}
-
-	return 0;
+	if (enable) {
+		if (pdata->qos_client_active_cnt == UINT_MAX) {
+			ret = -EOVERFLOW;
+			goto done;
+		}
+		if (!pdata->qos_client_active_cnt)
+			ret = msm_audio_update_qos_request(pdata, MSM_LL_QOS_VALUE);
+		if (!ret)
+			pdata->qos_client_active_cnt++;
+	} else {
+		if (pdata->qos_client_active_cnt == 1)
+			ret = msm_audio_update_qos_request(pdata, PM_QOS_CPU_LATENCY_DEFAULT_VALUE);
+		if (!ret && pdata->qos_client_active_cnt)
+			pdata->qos_client_active_cnt--;
+	}
+done:
+	mutex_unlock(&pdata->qos_lock);
+	return ret;
 }
 
 static int msm_qos_ctl_get(struct snd_kcontrol *kcontrol,
 		struct snd_ctl_elem_value *ucontrol)
 {
-	ucontrol->value.enumerated.item[0] = qos_vote_status;
+	struct msm_common_pdata *pdata = snd_kcontrol_chip(kcontrol);
+
+	if (!pdata)
+		return -ENODEV;
+	mutex_lock(&pdata->qos_lock);
+	ucontrol->value.enumerated.item[0] = !!pdata->qos_client_active_cnt;
+	mutex_unlock(&pdata->qos_lock);
 	return 0;
 }
 
@@ -1000,24 +1143,56 @@ static const struct snd_kcontrol_new card_pm_qos_controls[] = {
 			msm_qos_ctl_get, msm_qos_ctl_put),
 };
 
+static void msm_qos_ctl_free(struct snd_kcontrol *kcontrol)
+{
+	struct msm_common_pdata *pdata = snd_kcontrol_chip(kcontrol);
+
+	if (!pdata)
+		return;
+	mutex_lock(&pdata->qos_lock);
+	msm_audio_update_qos_request(pdata, PM_QOS_CPU_LATENCY_DEFAULT_VALUE);
+	pdata->qos_client_active_cnt = 0;
+	pdata->pm_qos_controls_registered = false;
+	mutex_unlock(&pdata->qos_lock);
+	kobject_put(&pdata->aud_dev_kobj);
+}
+
 static int register_pm_qos_latency_controls(struct snd_soc_pcm_runtime *rtd) {
 	struct snd_soc_component *lpass_cdc_component = NULL;
+	struct msm_common_pdata *pdata = msm_common_get_pdata(rtd->card);
+	struct snd_kcontrol *kcontrol;
 	int ret = 0;
+
+	if (!pdata)
+		return -ENODEV;
 	lpass_cdc_component = snd_soc_rtdcom_lookup(rtd, "lpass-cdc");
 	if (!lpass_cdc_component) {
 		pr_err("%s: could not find component for lpass-cdc\n",
 				__func__);
-		return -EINVAL;
+		return -ENOTSUPP;
 	}
 
-	ret = snd_soc_add_component_controls(lpass_cdc_component,
-			card_pm_qos_controls, ARRAY_SIZE(card_pm_qos_controls));
-	if (ret < 0) {
-		pr_err("%s: add common snd controls failed: %d\n",
-				__func__, ret);
-		return -EINVAL;
-	}
-	return 0;
+	if (pdata->pm_qos_controls_registered)
+		return 0;
+	kcontrol = snd_soc_cnew(card_pm_qos_controls, pdata, NULL,
+			lpass_cdc_component->name_prefix);
+	if (!kcontrol)
+		return -ENOMEM;
+	/* The enum's private_value remains intact. The control owns its state
+	 * reference until snd_card_free, including failed/deferred core binds.
+	 */
+	kobject_get(&pdata->aud_dev_kobj);
+	kcontrol->private_free = msm_qos_ctl_free;
+	/* snd_ctl_add also calls private_free on failure. */
+	ret = snd_ctl_add(rtd->card->snd_card, kcontrol);
+	if (!ret)
+		pdata->pm_qos_controls_registered = true;
+	return ret;
+}
+
+static void msm_channel_map_free(struct snd_kcontrol *kcontrol)
+{
+	kfree(snd_kcontrol_chip(kcontrol));
 }
 
 int msm_common_dai_link_init(struct snd_soc_pcm_runtime *rtd)
@@ -1025,7 +1200,6 @@ int msm_common_dai_link_init(struct snd_soc_pcm_runtime *rtd)
 	struct snd_soc_dai *codec_dai = asoc_rtd_to_codec(rtd, 0);
 	struct snd_soc_component *component = NULL;
 	struct snd_soc_dai_link *dai_link = rtd->dai_link;
-	struct device *dev = rtd->card->dev;
 
 	int ret = 0;
 	int index = 0;
@@ -1058,12 +1232,6 @@ int msm_common_dai_link_init(struct snd_soc_pcm_runtime *rtd)
 		return -EINVAL;
 	}
 
-	pdata = devm_kzalloc(dev, sizeof(struct chmap_pdata), GFP_KERNEL);
-	if (!pdata) {
-		ret = -ENOMEM;
-		goto free_backend;
-	}
-
 	if ((!strncmp(backend_name, "SLIM", strlen("SLIM"))) ||
 		(!strncmp(backend_name, "CODEC_DMA", strlen("CODEC_DMA")))) {
 		ctl_len = strlen(dai_link->stream_name) + 1 +
@@ -1079,35 +1247,39 @@ int msm_common_dai_link_init(struct snd_soc_pcm_runtime *rtd)
 		msm_common_channel_map[0].name = mixer_str;
 		msm_common_channel_map[0].private_value = 0;
 		pr_debug("Registering new mixer ctl %s\n", mixer_str);
-		ret = snd_soc_add_component_controls(component,
-				msm_common_channel_map,
-				ARRAY_SIZE(msm_common_channel_map));
-		kctl = snd_soc_card_get_kcontrol(rtd->card, mixer_str);
-		if (!kctl) {
-			pr_err("failed to get kctl %s\n", mixer_str);
-			ret = -EINVAL;
+		pdata = kzalloc(sizeof(*pdata), GFP_KERNEL);
+		if (!pdata) {
+			ret = -ENOMEM;
 			goto free_mixer_str;
 		}
-
 		pdata->dai[0] = codec_dai;
 		pdata->num_codec_dai = 1;
 		if (!strncmp(backend_name, "SLIM", strlen("SLIM"))) {
 			pdata->id = SLIM;
 		} else {
 			pdata->id = CODEC_DMA;
-			if (rtd->num_codecs <= MAX_CODEC_DAI) {
-				pdata->num_codec_dai = rtd->num_codecs;
+			if (rtd->dai_link->num_codecs <= MAX_CODEC_DAI) {
+				pdata->num_codec_dai = rtd->dai_link->num_codecs;
 				for_each_rtd_codec_dais(rtd, index, codec_dai) {
 					pdata->dai[index] = codec_dai;
 				}
 			}
 		}
-		kctl->private_data = pdata;
+		kctl = snd_soc_cnew(msm_common_channel_map, pdata, NULL, component->name_prefix);
+		if (!kctl) {
+			kfree(pdata);
+			ret = -ENOMEM;
+			goto free_mixer_str;
+		}
+		kctl->private_free = msm_channel_map_free;
+		ret = snd_ctl_add(rtd->card->snd_card, kctl);
+		if (ret)
+			goto free_mixer_str;
 	}
-	if (!kregister_pm_qos_latency_controls) {
-		if (!register_pm_qos_latency_controls(rtd))
-			kregister_pm_qos_latency_controls = true;
-	}
+	ret = register_pm_qos_latency_controls(rtd);
+	/* Non-LPASS links leave this control for a later LPASS link. */
+	if (ret == -ENOTSUPP)
+		ret = 0;
 
 free_mixer_str:
 	if (mixer_str) {

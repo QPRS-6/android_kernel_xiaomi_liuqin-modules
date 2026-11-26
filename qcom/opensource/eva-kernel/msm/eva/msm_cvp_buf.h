@@ -11,6 +11,7 @@
 #include <linux/types.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-heap.h>
+#include <linux/iosys-map.h>
 #include <linux/refcount.h>
 #include <media/msm_eva_private.h>
 
@@ -68,6 +69,10 @@ struct msm_cvp_smem {
 	atomic_t refcount;
 	struct dma_buf *dma_buf;
 	void *kvaddr;
+	struct iosys_map dmabuf_map;
+	bool vmap_acquired;
+	bool cpu_access_started;
+	bool lent;
 	u32 device_addr;
 	dma_addr_t dma_handle;
 	u32 size;

@@ -10,6 +10,8 @@
 #include <linux/mutex.h>
 #include <linux/types.h>
 
+#include "dsi_display_clone.h"
+
 struct dsi_display;
 
 enum dsi_display_mi_state {
@@ -23,13 +25,14 @@ enum dsi_display_mi_state {
  * struct dsi_display_mi - Xiaomi specific display state
  * @worker:       Worker sending local HBM commands.
  * @lhbm_work:    Applies @lhbm_target to the panel.
- * @lock:         Protects the fields below.
+ * @lock:         Protects MI fields below, except the independent clone state.
  * @lhbm_target:  Requested local HBM brightness in nits, 0 if off.
  * @allowed:      Panel is on and may receive local HBM commands.
  * @fod_ui:       Local HBM is visible on the panel.
  * @state:        Values of the pollable state nodes.
  * @dimming_off:  Dimming was reported as inactive because the panel doesn't
  *                use the backlight in doze.
+ * @clone:        Identified M81 composer clone state, protected by panel_lock.
  */
 struct dsi_display_mi {
 	struct kthread_worker *worker;
@@ -42,6 +45,7 @@ struct dsi_display_mi {
 	u32 state[DSI_DISPLAY_MI_STATE_MAX];
 
 	bool dimming_off;
+	struct dsi_display_clone clone;
 };
 
 void dsi_display_mi_init(struct dsi_display *display);

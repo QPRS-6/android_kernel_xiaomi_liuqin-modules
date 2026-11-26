@@ -4,6 +4,13 @@ LINUXINCLUDE    += -I$(EVA_ROOT)/include \
 
 ccflags-y += -I$(srctree)/drivers/media/platform/msm/synx/
 
+# External module port: use the real Synx provider's declarations and UAPI.
+# The running Image has no built-in Synx selection; this is a module-local
+# reachability declaration, not a replacement or a change to its kernel config.
+ccflags-y += -I$(SYNX_ROOT) -I$(SYNX_ROOT)/include
+ccflags-y += -I$(EVA_ROOT)/msm/eva
+ccflags-y += -DCONFIG_MSM_GLOBAL_SYNX_MODULE=1
+
 # add flag to compile mmrm actual implementatio instead of stub version.
 # to follow up with mmrm team if techpack users need to define this for long term?
 KBUILD_CPPFLAGS += -DCONFIG_MSM_MMRM
@@ -38,4 +45,3 @@ msm-eva-objs := eva/cvp.o \
         eva/msm_cvp_synx.o \
 		eva/cvp_fw_load.o
 obj-m += msm-eva.o
-

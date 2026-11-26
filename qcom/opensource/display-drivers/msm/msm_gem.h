@@ -20,6 +20,7 @@
 
 #include <linux/kref.h>
 #include <linux/dma-resv.h>
+#include <linux/iosys-map.h>
 #include "msm_drv.h"
 
 /* Additional internal-use only BO flags: */
@@ -99,7 +100,7 @@ struct msm_gem_object {
 	/**
 	 * count of active vmap'ing
 	 */
-	uint8_t vmap_count;
+	unsigned int vmap_count;
 
 	/* And object is either:
 	 *  inactive - on priv->inactive_list
@@ -122,6 +123,11 @@ struct msm_gem_object {
 	struct page **pages;
 	struct sg_table *sgt;
 	void *vaddr;
+	/* The full mapping owned by this importer, not a raw-address alias. */
+	struct iosys_map import_map;
+	unsigned int cpu_access_count;
+	/* Do not nest the object/IOVA lock beneath an import reservation. */
+	struct mutex import_vmap_lock;
 
 	struct list_head vmas;    /* list of msm_gem_vma */
 

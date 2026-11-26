@@ -17,6 +17,7 @@
 #include "cam_packet_util.h"
 #include "sem1217s.h"
 #include "rumbas4h.h"
+#include <linux/delay.h>
 
 #define FIRMWARE_UPDATE_RETRY_TIMES             3
 

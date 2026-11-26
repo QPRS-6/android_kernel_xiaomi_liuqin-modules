@@ -10,6 +10,7 @@
 #include <linux/sde_rsc.h>
 
 #include "msm_drv.h"
+#include "msm_firstcommit_diag.h"
 #include "sde_kms.h"
 #include <drm/drm_crtc.h>
 #include <drm/drm_crtc_helper.h>
@@ -417,6 +418,7 @@ static int _dce_dsc_setup_helper(struct sde_encoder_virt *sde_enc,
 	int dsc_pic_width;
 	int dsc_common_mode = 0;
 	int i, rc = 0;
+	static atomic_t diag_count = ATOMIC_INIT(0);
 
 	sde_kms = sde_encoder_get_kms(&sde_enc->base);
 
@@ -506,6 +508,17 @@ static int _dce_dsc_setup_helper(struct sde_encoder_virt *sde_enc,
 		if (rc)
 			break;
 	}
+	if (msm_firstcommit_diag_take(&diag_count))
+		pr_info("SDE_DSC_PROGRAM enc=%u result=%d topology=%d lm=%d dsc=%d intf=%d pic=%ux%u slice=%ux%u count=%u bpp=%u bpc=%u rc_profile=%x first_bpg=%u dec_delay=%u nfl_bpg=%u slice_bpg=%u scale_inc=%u intf_width=%d enc_width=%d packets=%d bytes_per_packet=%d common=%x\n",
+				sde_enc->base.base.id, rc, topology, num_lm, num_dsc, num_intf,
+				dsc->config.pic_width, dsc->config.pic_height,
+				dsc->config.slice_width, dsc->config.slice_height,
+				dsc->config.slice_count, dsc->config.bits_per_pixel,
+				dsc->config.bits_per_component, dsc->rc_profile,
+				dsc->config.first_line_bpg_offset, dsc->config.initial_dec_delay,
+				dsc->config.nfl_bpg_offset, dsc->config.slice_bpg_offset,
+				dsc->config.scale_increment_interval, intf_ip_w, enc_ip_w,
+				dsc->pkt_per_line, dsc->bytes_per_pkt, dsc_common_mode);
 
 	return rc;
 }
@@ -515,6 +528,7 @@ static int _dce_dsc_setup(struct sde_encoder_virt *sde_enc,
 {
 	struct drm_connector *drm_conn;
 	enum sde_rm_topology_name topology;
+	static atomic_t skip_diag = ATOMIC_INIT(0);
 
 	if (!sde_enc || !params || !sde_enc->phys_encs[0] ||
 			!sde_enc->phys_encs[0]->connector)
@@ -531,8 +545,13 @@ static int _dce_dsc_setup(struct sde_encoder_virt *sde_enc,
 	SDE_DEBUG_DCE(sde_enc, "topology:%d\n", topology);
 
 	if (sde_kms_rect_is_equal(&sde_enc->cur_conn_roi,
-			&sde_enc->prv_conn_roi))
+			&sde_enc->prv_conn_roi)) {
+		if (msm_firstcommit_diag_take(&skip_diag))
+			pr_info("SDE_DSC_PROGRAM_SKIP enc=%u topology=%d reason=same_roi roi=%ux%u\n",
+					sde_enc->base.base.id, topology,
+					sde_enc->cur_conn_roi.w, sde_enc->cur_conn_roi.h);
 		return 0;
+	}
 
 	SDE_EVT32(DRMID(&sde_enc->base), topology,
 			sde_enc->cur_conn_roi.x, sde_enc->cur_conn_roi.y,

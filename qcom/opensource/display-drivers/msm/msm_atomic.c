@@ -18,15 +18,20 @@
  */
 #include <drm/drm_panel.h>
 #include <drm/drm_vblank.h>
+#include <drm/drm_framebuffer.h>
 
 #include "msm_drv.h"
 #include "msm_gem.h"
 #include "msm_kms.h"
 #include "sde_trace.h"
+#include "msm_firstcommit_diag.h"
 #include <drm/drm_atomic_uapi.h>
 #include <drm/drm_bridge.h>
 
 #define MULTIPLE_CONN_DETECTED(x) (x > 1)
+
+/* Arm only after an imported scanout frame, never consume on early fbcon. */
+atomic_t msm_firstcommit_diag_armed = ATOMIC_INIT(0);
 
 struct msm_commit {
 	struct drm_device *dev;
@@ -573,17 +578,34 @@ static void complete_commit(struct msm_commit *c)
 	struct drm_device *dev = state->dev;
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
+	static atomic_t diag_count = ATOMIC_INIT(0);
+	bool diag = msm_firstcommit_diag_take(&diag_count);
+	int fence_ret;
 
-	drm_atomic_helper_wait_for_fences(dev, state, false);
+	if (diag)
+		pr_info("SDE_FIRSTCOMMIT worker begin crtc_mask=%x plane_mask=%x nonblock=%d\n",
+				c->crtc_mask, c->plane_mask, c->nonblock);
+
+	fence_ret = drm_atomic_helper_wait_for_fences(dev, state, false);
+	if (diag)
+		pr_info("SDE_FIRSTCOMMIT worker fence_wait ret=%d\n", fence_ret);
 
 	kms->funcs->prepare_commit(kms, state);
+	if (diag)
+		pr_info("SDE_FIRSTCOMMIT worker prepare_commit returned\n");
 
 	msm_atomic_helper_commit_modeset_disables(dev, state);
+	if (diag)
+		pr_info("SDE_FIRSTCOMMIT worker modeset_disables returned\n");
 
 	drm_atomic_helper_commit_planes(dev, state,
 				DRM_PLANE_COMMIT_ACTIVE_ONLY);
+	if (diag)
+		pr_info("SDE_FIRSTCOMMIT worker planes returned\n");
 
 	msm_atomic_helper_commit_modeset_enables(dev, state);
+	if (diag)
+		pr_info("SDE_FIRSTCOMMIT worker modeset_enables returned\n");
 
 	/* NOTE: _wait_for_vblanks() only waits for vblank on
 	 * enabled CRTCs.  So we end up faulting when disabling
@@ -599,10 +621,14 @@ static void complete_commit(struct msm_commit *c)
 	 */
 
 	msm_atomic_wait_for_commit_done(dev, state);
+	if (diag)
+		pr_info("SDE_FIRSTCOMMIT worker commit_wait returned\n");
 
 	drm_atomic_helper_cleanup_planes(dev, state);
 
 	kms->funcs->complete_commit(kms, state);
+	if (diag)
+		pr_info("SDE_FIRSTCOMMIT worker complete_commit returned\n");
 
 	drm_atomic_state_put(state);
 
@@ -729,6 +755,40 @@ int msm_atomic_commit(struct drm_device *dev,
 	struct drm_plane *plane;
 	struct drm_plane_state *old_plane_state, *new_plane_state;
 	int i, ret;
+	static atomic_t diag_count = ATOMIC_INIT(0);
+	bool diag;
+
+	for_each_new_plane_in_state(state, plane, new_plane_state, i) {
+		struct drm_framebuffer *fb = new_plane_state->fb;
+
+		if (fb && fb->obj[0] && fb->obj[0]->import_attach) {
+			atomic_set(&msm_firstcommit_diag_armed, 1);
+			break;
+		}
+	}
+	diag = msm_firstcommit_diag_take(&diag_count);
+
+	if (diag) {
+		pr_info("SDE_FIRSTCOMMIT entry nonblock=%d allow_modeset=%d\n",
+				nonblock, state->allow_modeset);
+		for_each_new_crtc_in_state(state, crtc, crtc_state, i)
+			pr_info("SDE_FIRSTCOMMIT crtc=%u active=%d enable=%d mode_changed=%d active_changed=%d connectors_changed=%d planes=%x encoders=%x\n",
+				crtc->base.id, crtc_state->active, crtc_state->enable,
+				crtc_state->mode_changed, crtc_state->active_changed,
+				crtc_state->connectors_changed, crtc_state->plane_mask,
+				crtc_state->encoder_mask);
+		for_each_new_plane_in_state(state, plane, new_plane_state, i) {
+			struct drm_framebuffer *fb = new_plane_state->fb;
+			struct dma_fence *fence = new_plane_state->fence;
+
+			pr_info("SDE_FIRSTCOMMIT plane=%u crtc=%u fb=%u fourcc=%x modifier=%llx input_fence=%d fence_context=%llu fence_seq=%llu\n",
+				plane->base.id, new_plane_state->crtc ?
+				new_plane_state->crtc->base.id : 0,
+				fb ? fb->base.id : 0, fb ? fb->format->format : 0,
+				fb ? fb->modifier : 0, !!fence,
+				fence ? fence->context : 0, fence ? fence->seqno : 0);
+		}
+	}
 
 	if (!priv || priv->shutdown_in_progress) {
 		DRM_ERROR("priv is null or shutdwon is in-progress\n");
@@ -737,6 +797,8 @@ int msm_atomic_commit(struct drm_device *dev,
 
 	SDE_ATRACE_BEGIN("atomic_commit");
 	ret = drm_atomic_helper_prepare_planes(dev, state);
+	if (diag)
+		pr_info("SDE_FIRSTCOMMIT prepare_planes ret=%d\n", ret);
 	if (ret) {
 		SDE_ATRACE_END("atomic_commit");
 		return ret;
@@ -830,6 +892,8 @@ retry:
 
 	drm_atomic_state_get(state);
 	msm_atomic_commit_dispatch(dev, state, c);
+	if (diag)
+		pr_info("SDE_FIRSTCOMMIT dispatch returned nonblock=%d\n", nonblock);
 
 	SDE_ATRACE_END("atomic_commit");
 

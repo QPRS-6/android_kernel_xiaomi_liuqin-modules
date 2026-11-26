@@ -2633,6 +2633,10 @@ static const struct snd_soc_dai_ops cs35l43_ops = {
 	.set_tdm_slot = cs35l43_dai_set_tdm_slot,
 };
 
+static const struct snd_soc_dai_ops cs35l43_textlog_ops = {
+	.compress_new = snd_soc_new_compress,
+};
+
 static struct snd_soc_dai_driver cs35l43_dai[] = {
 	{
 		.name = "cs35l43-pcm",
@@ -2652,7 +2656,7 @@ static struct snd_soc_dai_driver cs35l43_dai[] = {
 			.formats = CS35L43_TX_FORMATS,
 		},
 		.ops = &cs35l43_ops,
-		.symmetric_rates = 1,
+		.symmetric_rate = 1,
 	},
 	{
 		.name = "cs35l43-cpu-textlog",
@@ -2663,7 +2667,7 @@ static struct snd_soc_dai_driver cs35l43_dai[] = {
 			.rates = SNDRV_PCM_RATE_KNOT,
 			.formats = CS35L43_RX_FORMATS,
 		},
-		.compress_new = &snd_soc_new_compress,
+		.ops = &cs35l43_textlog_ops,
 	},
 	{
 		.name = "cs35l43-dsp-textlog",

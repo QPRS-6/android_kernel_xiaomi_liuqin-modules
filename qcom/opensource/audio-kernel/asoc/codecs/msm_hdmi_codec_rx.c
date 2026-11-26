@@ -363,10 +363,9 @@ static int msm_ext_disp_audio_device_get(struct snd_kcontrol *kcontrol,
 			snd_soc_kcontrol_component(kcontrol);
 	struct msm_ext_disp_audio_codec_rx_data *codec_data;
 	int rc = 0;
-	int dai_id = ((struct soc_multi_mixer_control *)
-				kcontrol->private_value)->shift;
+	int dai_id = kcontrol->private_value;
 
-	if (dai_id < 0 || dai_id > DP_DAI2) {
+	if (dai_id != DP_DAI1 && dai_id != DP_DAI2 && dai_id != HDMI_MS_DAI) {
 		dev_err(component->dev,
 			"%s: invalid dai id: %d\n", __func__, dai_id);
 		rc = -EINVAL;
@@ -381,8 +380,10 @@ static int msm_ext_disp_audio_device_get(struct snd_kcontrol *kcontrol,
 		rc = -EINVAL;
 		goto done;
 	}
+	mutex_lock(&codec_data->dp_ops_lock);
 	ucontrol->value.integer.value[0] = codec_data->ctl[dai_id];
 	ucontrol->value.integer.value[1] = codec_data->stream[dai_id];
+	mutex_unlock(&codec_data->dp_ops_lock);
 
 done:
 	return rc;
@@ -395,10 +396,9 @@ static int msm_ext_disp_audio_device_set(struct snd_kcontrol *kcontrol,
 			snd_soc_kcontrol_component(kcontrol);
 	struct msm_ext_disp_audio_codec_rx_data *codec_data;
 	int rc = 0;
-	int dai_id = ((struct soc_multi_mixer_control *)
-				kcontrol->private_value)->shift;
+	int dai_id = kcontrol->private_value;
 
-	if (dai_id < 0 || dai_id > DP_DAI2) {
+	if (dai_id != DP_DAI1 && dai_id != DP_DAI2 && dai_id != HDMI_MS_DAI) {
 		dev_err(component->dev,
 			"%s: invalid dai id: %d\n", __func__, dai_id);
 		rc = -EINVAL;
@@ -433,6 +433,23 @@ static int msm_ext_disp_audio_device_set(struct snd_kcontrol *kcontrol,
 done:
 	return rc;
 }
+
+/* Preserve the shipped two-integer controller/stream mixer wire contract. */
+static int msm_ext_disp_audio_device_info(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 2;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = DP_STREAM_MAX - 1;
+	return 0;
+}
+
+#define MSM_EXT_DISP_AUDIO_DEVICE(xname, xdai) \
+{	.iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = xname, \
+	.info = msm_ext_disp_audio_device_info, \
+	.get = msm_ext_disp_audio_device_get, \
+	.put = msm_ext_disp_audio_device_set, .private_value = xdai }
 
 static const struct snd_kcontrol_new msm_ext_disp_codec_rx_controls[] = {
 	{
@@ -490,18 +507,9 @@ static const struct snd_kcontrol_new msm_ext_disp_codec_rx_controls[] = {
 		     ext_disp_audio_ack_state3,
 		     NULL, msm_ext_disp_audio_ack_set),
 
-	SOC_SINGLE_MULTI_EXT("External Display Audio Device",
-			SND_SOC_NOPM, DP_DAI1, DP_STREAM_MAX - 1, 0, 2,
-			msm_ext_disp_audio_device_get,
-			msm_ext_disp_audio_device_set),
-	SOC_SINGLE_MULTI_EXT("External Display1 Audio Device",
-			SND_SOC_NOPM, DP_DAI2, DP_STREAM_MAX - 1, 0, 2,
-			msm_ext_disp_audio_device_get,
-			msm_ext_disp_audio_device_set),
-	SOC_SINGLE_MULTI_EXT("External HDMI Device",
-			SND_SOC_NOPM, HDMI_MS_DAI, DP_STREAM_MAX - 1, 0, 2,
-			msm_ext_disp_audio_device_get,
-			msm_ext_disp_audio_device_set),
+	MSM_EXT_DISP_AUDIO_DEVICE("External Display Audio Device", DP_DAI1),
+	MSM_EXT_DISP_AUDIO_DEVICE("External Display1 Audio Device", DP_DAI2),
+	MSM_EXT_DISP_AUDIO_DEVICE("External HDMI Device", HDMI_MS_DAI),
 
 };
 
@@ -735,6 +743,7 @@ static int msm_ext_disp_audio_codec_rx_probe(
 {
 	struct msm_ext_disp_audio_codec_rx_data *codec_data;
 	struct device_node *of_node_parent = NULL;
+	int ret;
 
 	codec_data = kzalloc(sizeof(struct msm_ext_disp_audio_codec_rx_data),
 		GFP_KERNEL);
@@ -754,6 +763,7 @@ static int msm_ext_disp_audio_codec_rx_probe(
 	}
 
 	codec_data->ext_disp_core_pdev = of_find_device_by_node(of_node_parent);
+	of_node_put(of_node_parent);
 	if (!codec_data->ext_disp_core_pdev) {
 		dev_err(component->dev, "%s(): can't get parent pdev\n",
 			__func__);
@@ -761,16 +771,19 @@ static int msm_ext_disp_audio_codec_rx_probe(
 		return -ENODEV;
 	}
 
-	if (msm_ext_disp_register_audio_codec(codec_data->ext_disp_core_pdev,
-				&codec_data->ext_disp_ops)) {
-		dev_err(component->dev, "%s(): can't register with ext disp core",
-				__func__);
-		kfree(codec_data);
-		return -ENODEV;
-	}
-
 	mutex_init(&codec_data->dp_ops_lock);
 	dev_set_drvdata(component->dev, codec_data);
+	ret = msm_ext_disp_register_audio_codec(codec_data->ext_disp_core_pdev,
+					       &codec_data->ext_disp_ops);
+	if (ret) {
+		dev_err(component->dev, "%s(): can't register with ext disp core",
+				__func__);
+		dev_set_drvdata(component->dev, NULL);
+		mutex_destroy(&codec_data->dp_ops_lock);
+		put_device(&codec_data->ext_disp_core_pdev->dev);
+		kfree(codec_data);
+		return ret;
+	}
 
 	dev_dbg(component->dev, "%s(): registered %s with ext disp core\n",
 		__func__, component->name);
@@ -784,7 +797,11 @@ static void msm_ext_disp_audio_codec_rx_remove(
 	struct msm_ext_disp_audio_codec_rx_data *codec_data;
 
 	codec_data = dev_get_drvdata(component->dev);
+	msm_ext_disp_unregister_audio_codec(codec_data->ext_disp_core_pdev,
+					  &codec_data->ext_disp_ops);
+	dev_set_drvdata(component->dev, NULL);
 	mutex_destroy(&codec_data->dp_ops_lock);
+	put_device(&codec_data->ext_disp_core_pdev->dev);
 	kfree(codec_data);
 
 	return;

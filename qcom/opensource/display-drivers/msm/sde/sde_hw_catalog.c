@@ -10,15 +10,10 @@
 #include <linux/platform_device.h>
 #include <linux/soc/qcom/llcc-qcom.h>
 #include <linux/pm_qos.h>
+#include <soc/qcom/of_common.h>
 
 #include "sde_hw_mdss.h"
 #include "sde_hw_catalog.h"
-
-/* of_fdt_get_ddrtype() is a downstream only helper, report "unknown" */
-static inline int of_fdt_get_ddrtype(void)
-{
-	return 0;
-}
 
 #include "sde_hw_catalog_format.h"
 #include "sde_kms.h"
@@ -3555,8 +3550,9 @@ static int sde_cache_parse_dt(struct device_node *np,
 
 	slice = llcc_slice_getd(LLCC_DISP);
 	if (IS_ERR_OR_NULL(slice)) {
-		SDE_ERROR("failed to get system cache %ld\n", PTR_ERR(slice));
-		return -EINVAL;
+		SDE_DEBUG("failed to get system cache %ld, disabling img cache\n",
+				PTR_ERR(slice));
+		return 0;
 	}
 
 	sc_cfg[SDE_SYS_CACHE_DISP].has_sys_cache = true;
@@ -3570,9 +3566,9 @@ static int sde_cache_parse_dt(struct device_node *np,
 	if (test_bit(SDE_MDP_LLCC_DISP_LR, &sde_cfg->mdp[0].features)) {
 		slice = llcc_slice_getd(LLCC_DISP_LFT);
 		if (IS_ERR_OR_NULL(slice)) {
-			SDE_ERROR("failed to get disp left system cache %ld\n",
+			SDE_DEBUG("failed to get disp left system cache %ld, disabling img cache\n",
 				PTR_ERR(slice));
-			return -EINVAL;
+			return 0;
 		}
 
 		sc_cfg[SDE_SYS_CACHE_DISP_LEFT].has_sys_cache = true;
@@ -3585,9 +3581,9 @@ static int sde_cache_parse_dt(struct device_node *np,
 
 		slice = llcc_slice_getd(LLCC_DISP_RGT);
 		if (IS_ERR_OR_NULL(slice)) {
-			SDE_ERROR("failed to get disp right system cache %ld\n",
+			SDE_DEBUG("failed to get disp right system cache %ld, disabling img cache\n",
 				PTR_ERR(slice));
-			return -EINVAL;
+			return 0;
 		}
 
 		sc_cfg[SDE_SYS_CACHE_DISP_RIGHT].has_sys_cache = true;
@@ -4065,6 +4061,11 @@ static void _sde_top_parse_dt_helper(struct sde_mdss_cfg *cfg,
 	cfg->mdp[0].ubwc_swizzle = props->exists[UBWC_SWIZZLE] ?
 			PROP_VALUE_ACCESS(props->values, UBWC_SWIZZLE, 0) :
 			DEFAULT_SDE_UBWC_SWIZZLE;
+
+	pr_info_once("SDE_UBWC_CONFIG ddr_type=%d version=%x highest_bank_bit=%u swizzle=%u static=%u macrotile=%u\n",
+			of_fdt_get_ddrtype(), cfg->ubwc_version,
+			cfg->mdp[0].highest_bank_bit, cfg->mdp[0].ubwc_swizzle,
+			cfg->mdp[0].ubwc_static, cfg->macrotile_mode);
 
 	cfg->mdp[0].has_dest_scaler =
 		PROP_VALUE_ACCESS(props->values, DEST_SCALER, 0);

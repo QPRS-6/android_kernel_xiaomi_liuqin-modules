@@ -9,13 +9,13 @@
 #include <linux/ioctl.h>
 #include <linux/list.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/types.h>
 #include <linux/version.h>
 #include <linux/io.h>
-#include <soc/qcom/of_common.h>
 #include "msm_cvp_internal.h"
 #include "msm_cvp_debug.h"
 #include "cvp_hfi_api.h"
@@ -475,19 +475,32 @@ MODULE_DEVICE_TABLE(of, msm_cvp_dt_match);
 
 int cvp_of_fdt_get_ddrtype(void)
 {
-#ifdef FIXED_DDR_TYPE
-	/* of_fdt_get_ddrtype() is usually unavailable during pre-sil */
-	return DDR_TYPE_LPDDR5;
-#else
-	return of_fdt_get_ddrtype();
-#endif
+	struct device_node *memory;
+	u32 ddr_type;
+	int rc;
+
+	/* The bootloader supplies the DDR type on the memory node. */
+	memory = of_find_node_by_path("/memory");
+	if (!memory)
+		memory = of_find_node_by_type(NULL, "memory");
+	if (!memory)
+		return -ENOENT;
+
+	rc = of_property_read_u32(memory, "ddr_device_type", &ddr_type);
+	of_node_put(memory);
+	if (rc)
+		return -ENOENT;
+	if (!ddr_type || ddr_type > INT_MAX)
+		return -EINVAL;
+
+	return ddr_type;
 }
 
 void *cvp_get_drv_data(struct device *dev)
 {
 	struct msm_cvp_platform_data *driver_data;
 	const struct of_device_id *match;
-	uint32_t ddr_type = DDR_TYPE_LPDDR5;
+	int ddr_type;
 
 	driver_data = &default_data;
 
@@ -503,9 +516,10 @@ void *cvp_get_drv_data(struct device *dev)
 
 	if (!strcmp(match->compatible, "qcom,waipio-cvp")) {
 		ddr_type = cvp_of_fdt_get_ddrtype();
-		if (ddr_type == -ENOENT) {
+		if (ddr_type < 0) {
 			dprintk(CVP_ERR,
-				"Failed to get ddr type, use LPDDR5\n");
+				"Failed to get DDR type: %d\n", ddr_type);
+			return NULL;
 		}
 
 		if (driver_data->ubwc_config &&

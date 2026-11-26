@@ -3158,7 +3158,7 @@ int wm_adsp2_preloader_put(struct snd_kcontrol *kcontrol,
 		(struct soc_mixer_control *)kcontrol->private_value;
 	struct wm_adsp *dsp = &dsps[mc->shift - 1];
 	char preload[32];
-	adsp_dbg(dsp, "wm_adsp2_preloader_put: %d\n", ucontrol->value.integer.value[0]);
+	adsp_dbg(dsp, "wm_adsp2_preloader_put: %ld\n", ucontrol->value.integer.value[0]);
 
 	if (dsp->preloaded == ucontrol->value.integer.value[0])
 		return 0;

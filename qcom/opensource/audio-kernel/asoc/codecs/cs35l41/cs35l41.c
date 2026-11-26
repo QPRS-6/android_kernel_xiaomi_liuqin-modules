@@ -30,6 +30,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/of_device.h>
 #include <linux/of_gpio.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/regmap.h>
 #include <sound/core.h>
 #include <sound/pcm.h>
@@ -48,7 +49,7 @@
 
 #include "wm_adsp.h"
 #include "cs35l41.h"
-#include <sound/cs35l41.h>
+#include <uapi/audio/sound/cs35l41.h>
 
 static const char * const cs35l41_supplies[] = {
 	"VA",
@@ -701,9 +702,11 @@ static int cs35l41_do_fast_switch(struct cs35l41_private *cs35l41)
 		}
 	}
 
-	wm_adsp_write_ctl(&cs35l41->dsp, "CSPL_UPDATE_PARAMS_CONFIG",
+	ret = wm_adsp_write_ctl(&cs35l41->dsp, "CSPL_UPDATE_PARAMS_CONFIG",
 			  WMFW_ADSP2_YM, 0xcd,
 			  data_ctl_buf, data_ctl_len * sizeof(s32));
+	if (ret)
+		goto exit;
 
 	dev_dbg(cs35l41->dev,
 		"Wrote %u reg for CSPL_UPDATE_PARAMS_CONFIG\n", data_ctl_len);
@@ -718,14 +721,18 @@ static int cs35l41_do_fast_switch(struct cs35l41_private *cs35l41)
 #endif
 
 	cmd_ctl = cpu_to_be32(CSPL_CMD_UPDATE_PARAM);
-	wm_adsp_write_ctl(&cs35l41->dsp, "CSPL_COMMAND",
+	ret = wm_adsp_write_ctl(&cs35l41->dsp, "CSPL_COMMAND",
 			  WMFW_ADSP2_XM, 0xcd, &cmd_ctl, sizeof(s32));
+	if (ret)
+		goto exit;
 
 	/* Verify CSPL COMMAND */
 	for (i = 0; i < 5; i++) {
-		wm_adsp_read_ctl(&cs35l41->dsp, "CSPL_STATE",
+		ret = wm_adsp_read_ctl(&cs35l41->dsp, "CSPL_STATE",
 				 WMFW_ADSP2_XM, 0xcd, &st_ctl,
 				 sizeof(s32));
+		if (ret)
+			goto exit;
 		if (be32_to_cpu(st_ctl) == CSPL_ST_RUNNING) {
 			dev_dbg(cs35l41->dev,
 				"CSPL STATE == RUNNING (%u attempt)\n", i);
@@ -1554,42 +1561,44 @@ static int cs35l41_channel_swap_put(struct snd_kcontrol *kcontrol,
 				 struct snd_ctl_elem_value *ucontrol)
 {
 	struct snd_soc_component *component =
-	   snd_soc_kcontrol_component(kcontrol);
+		snd_soc_kcontrol_component(kcontrol);
 	struct cs35l41_private *cs35l41 =
-	   snd_soc_component_get_drvdata(component);
-	int val;
+		snd_soc_component_get_drvdata(component);
+	__be32 val;
 
-	if (cs35l41->dsp.booted) {
-	  if (ucontrol->value.integer.value[0])
-		 val = 0x400000;
-	  else
-		 val = 0;
+	if (ucontrol->value.enumerated.item[0] > 1)
+		return -EINVAL;
+	if (!cs35l41->dsp.booted)
+		return 0;
 
-	  val = cpu_to_be32(val);
-	  wm_adsp_write_ctl(&cs35l41->dsp, "CH_BAL", WMFW_ADSP2_XM, 0xcd, (void *)&val, sizeof(__be32));
-	}
-
-	return 0;
+	val = cpu_to_be32(ucontrol->value.enumerated.item[0] ? 0x400000 : 0);
+	return wm_adsp_write_ctl(&cs35l41->dsp, "CH_BAL", WMFW_ADSP2_XM,
+				 0xcd, &val, sizeof(val));
 }
 
 static int cs35l41_channel_swap_get(struct snd_kcontrol *kcontrol,
 				 struct snd_ctl_elem_value *ucontrol)
 {
 	struct snd_soc_component *component =
-	   snd_soc_kcontrol_component(kcontrol);
+		snd_soc_kcontrol_component(kcontrol);
 	struct cs35l41_private *cs35l41 =
-	   snd_soc_component_get_drvdata(component);
+		snd_soc_component_get_drvdata(component);
 	int swapped = 0;
-	int val;
+	__be32 val;
+	int ret;
 
 	if (cs35l41->dsp.booted) {
-	  wm_adsp_read_ctl(&cs35l41->dsp, "CH_BAL", WMFW_ADSP2_XM, 0xcd, (void *)&val, sizeof(__be32));
+		ret = wm_adsp_read_ctl(&cs35l41->dsp, "CH_BAL", WMFW_ADSP2_XM,
+				       0xcd, &val, sizeof(val));
+		if (ret)
+			return ret;
 
-	  dev_dbg(cs35l41->dev, "%s: CH_BAL = 0x%08x\n", __func__, be32_to_cpu(val));
-	  swapped = (0x400000==be32_to_cpu(val)) ? 1 : 0;
+		dev_dbg(cs35l41->dev, "%s: CH_BAL = 0x%08x\n", __func__,
+			be32_to_cpu(val));
+		swapped = be32_to_cpu(val) == 0x400000;
 	}
 
-	ucontrol->value.integer.value[0] = swapped;
+	ucontrol->value.enumerated.item[0] = swapped;
 
 	return 0;
 }
@@ -3033,6 +3042,7 @@ static void cs35l41_component_remove(struct snd_soc_component *component)
 	struct cs35l41_private *cs35l41 =
 		snd_soc_component_get_drvdata(component);
 
+	cancel_work_sync(&cs35l41->dsp.delta_work);
 	wm_adsp2_component_remove(&cs35l41->dsp, component);
 }
 
@@ -3062,7 +3072,7 @@ static struct snd_soc_dai_driver cs35l41_dai[] = {
 			.formats = CS35L41_TX_FORMATS,
 		},
 		.ops = &cs35l41_ops,
-		.symmetric_rates = 1,
+		.symmetric_rate = 1,
 	},
 };
 
@@ -4164,8 +4174,12 @@ err:
 
 int cs35l41_remove(struct cs35l41_private *cs35l41)
 {
-	destroy_workqueue(cs35l41->wq);
 	sysfs_remove_group(&cs35l41->dev->kobj, &cs35l41_attribute_group);
+	/* Card disconnect/DAPM shutdown and component work drain must finish
+	 * while coefficient storage, interrupts and locks are still alive.
+	 */
+	snd_soc_unregister_component(cs35l41->dev);
+	destroy_workqueue(cs35l41->wq);
 	mutex_destroy(&cs35l41->hb_lock);
 	destroy_workqueue(cs35l41->vol_ctl.ramp_wq);
 	mutex_destroy(&cs35l41->vol_ctl.vol_mutex);
@@ -4174,7 +4188,6 @@ int cs35l41_remove(struct cs35l41_private *cs35l41)
 	wm_adsp2_remove(&cs35l41->dsp);
 	mutex_destroy(&cs35l41->rate_lock);
 	regulator_bulk_disable(cs35l41->num_supplies, cs35l41->supplies);
-	snd_soc_unregister_component(cs35l41->dev);
 	return 0;
 }
 

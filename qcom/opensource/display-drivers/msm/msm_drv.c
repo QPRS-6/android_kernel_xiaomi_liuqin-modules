@@ -47,6 +47,8 @@
 #include <drm/drm_ioctl.h>
 #include <drm/drm_vblank.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_client.h>
+#include <drm/drm_fbdev_generic.h>
 #include <drm/drm_auth.h>
 #include <drm/drm_probe_helper.h>
 
@@ -56,6 +58,7 @@
 #include "msm_mmu.h"
 #include "sde_wb.h"
 #include "sde_dbg.h"
+#include "dsi/dsi_backlight_liuqin.h"
 #include <drm/drm_crtc.h>
 #include <drm/drm_gem.h>
 
@@ -101,17 +104,12 @@ static DEFINE_MUTEX(msm_release_lock);
 
 static void msm_fb_output_poll_changed(struct drm_device *dev)
 {
-	struct msm_drm_private *priv = NULL;
-
 	if (!dev) {
 		DRM_ERROR("output_poll_changed failed, invalid input\n");
 		return;
 	}
 
-	priv = dev->dev_private;
-
-	if (priv->fbdev)
-		drm_fb_helper_hotplug_event(priv->fbdev);
+	drm_client_dev_hotplug(dev);
 }
 
 static void msm_drm_display_thread_priority_worker(struct kthread_work *work)
@@ -187,7 +185,40 @@ module_param(reglog, bool, 0600);
 static bool fbdev = true;
 MODULE_PARM_DESC(fbdev, "Enable fbdev compat layer");
 module_param(fbdev, bool, 0600);
+#else
+#define fbdev false
 #endif
+
+/* kms->client is embedded, so the DRM core must not kfree() this client. */
+static void msm_kms_client_unregister(struct drm_client_dev *client)
+{
+	drm_client_release(client);
+	client->dev = NULL;
+}
+
+static const struct drm_client_funcs msm_kms_client_funcs = {
+	.unregister = msm_kms_client_unregister,
+};
+
+static int msm_drm_init_client(struct drm_device *ddev, struct msm_kms *kms)
+{
+	int ret;
+
+	if (fbdev) {
+		/* The generic client owns hotplug retries, buffers and teardown. */
+		drm_fbdev_generic_setup(ddev, 32);
+		return 0;
+	}
+	if (!kms)
+		return -ENODEV;
+	ret = drm_client_init(ddev, &kms->client, "kms_client", &msm_kms_client_funcs);
+	if (ret) {
+		kms->client.dev = NULL;
+		return ret;
+	}
+	drm_client_register(&kms->client);
+	return 0;
+}
 
 static char *vram = "16m";
 MODULE_PARM_DESC(vram, "Configure VRAM size (for devices without IOMMU/GPUMMU)");
@@ -405,6 +436,15 @@ static int msm_drm_uninit(struct device *dev)
 	flush_workqueue(priv->wq);
 	pm_runtime_get_sync(dev);
 
+	drm_kms_helper_poll_fini(ddev);
+	if (priv->registered) {
+		/* Prevent lastclose from restoring clients while unregistering. */
+		priv->registered = false;
+		drm_dev_unregister(ddev);
+	}
+	/* Clients and scanout must stop while the KMS workers/IRQs still exist. */
+	drm_atomic_helper_shutdown(ddev);
+
 	/* clean up display commit/event worker threads */
 	for (i = 0; i < priv->num_crtcs; i++) {
 		if (priv->disp_thread[i].thread) {
@@ -420,29 +460,17 @@ static int msm_drm_uninit(struct device *dev)
 		}
 	}
 
-	drm_kms_helper_poll_fini(ddev);
 	if (kms && kms->funcs)
 		kms->funcs->debugfs_destroy(kms);
 
 	sde_dbg_destroy();
 	debugfs_remove_recursive(priv->debug_root);
-	drm_mode_config_cleanup(ddev);
-
-	if (priv->registered) {
-		drm_dev_unregister(ddev);
-		priv->registered = false;
-	}
-
-#ifdef CONFIG_DRM_FBDEV_EMULATION
-	if (fbdev && priv->fbdev)
-		msm_fbdev_free(ddev);
-#endif
-	drm_atomic_helper_shutdown(ddev);
 	if (priv->irq) {
 		msm_irq_uninstall(ddev);
 		free_irq(priv->irq, ddev);
 		priv->irq = 0;
 	}
+	drm_mode_config_cleanup(ddev);
 
 	if (kms && kms->funcs) {
 		kms->funcs->destroy(kms);
@@ -826,10 +854,11 @@ static int msm_drm_component_init(struct device *dev)
 	int ret;
 	struct drm_crtc *crtc;
 
-	ret = msm_mdss_init(ddev);
-	if (ret)
-		goto mdss_init_fail;
-
+	if (!priv->mdss) {
+		ret = msm_mdss_init(ddev);
+		if (ret)
+			goto mdss_init_fail;
+	}
 	priv->wq = alloc_ordered_workqueue("msm_drm", 0);
 	init_waitqueue_head(&priv->pending_crtcs_event);
 
@@ -905,6 +934,8 @@ static int msm_drm_component_init(struct device *dev)
 			dev_err(dev, "failed to install IRQ handler\n");
 			goto fail;
 		}
+		dev_info(dev, "SDE_FIRSTCOMMIT display_irq request/postinstall success irq=%d\n",
+				irq);
 	}
 
 	drm_mode_config_reset(ddev);
@@ -922,21 +953,10 @@ static int msm_drm_component_init(struct device *dev)
 		}
 	}
 
-#ifdef CONFIG_DRM_FBDEV_EMULATION
-	if (fbdev)
-		priv->fbdev = msm_fbdev_init(ddev);
-#endif
-
-	/* create drm client only when fbdev is not supported */
-	if (!priv->fbdev) {
-		ret = drm_client_init(ddev, &kms->client, "kms_client", NULL);
-		if (ret) {
-			DRM_ERROR("failed to init kms_client: %d\n", ret);
-			kms->client.dev = NULL;
-			goto fail;
-		}
-
-		drm_client_register(&kms->client);
+	ret = msm_drm_init_client(ddev, kms);
+	if (ret) {
+		DRM_ERROR("failed to init DRM client: %d\n", ret);
+		goto fail;
 	}
 
 	ret = sde_dbg_debugfs_register(dev);
@@ -1071,7 +1091,7 @@ static void msm_lastclose(struct drm_device *dev)
 	struct msm_kms *kms;
 	int i, rc;
 
-	if (!priv || !priv->kms)
+	if (!priv || !priv->kms || !priv->registered)
 		return;
 
 	kms = priv->kms;
@@ -1116,8 +1136,8 @@ static void msm_lastclose(struct drm_device *dev)
 
 	msm_atomic_flush_display_threads(priv);
 
-	if (priv->fbdev) {
-		rc = drm_fb_helper_restore_fbdev_mode_unlocked(priv->fbdev);
+	if (dev->fb_helper) {
+		rc = drm_fb_helper_restore_fbdev_mode_unlocked(dev->fb_helper);
 		if (rc)
 			DRM_ERROR("restore FBDEV mode failed: %d\n", rc);
 	} else if (kms && kms->client.dev) {
@@ -1796,6 +1816,7 @@ static struct drm_driver msm_driver = {
 	.lastclose          = msm_lastclose,
 	.dumb_create        = msm_gem_dumb_create,
 	.dumb_map_offset    = msm_gem_dumb_map_offset,
+	.gem_prime_import   = msm_gem_prime_import,
 	.gem_prime_import_sg_table = msm_gem_prime_import_sg_table,
 	.ioctls             = msm_ioctls,
 	.num_ioctls         = ARRAY_SIZE(msm_ioctls),
@@ -2254,7 +2275,18 @@ static int msm_pdev_probe(struct platform_device *pdev)
 		return -ENODEV;
 
 	pdev->dev.coherent_dma_mask = DMA_BIT_MASK(32);
-	return component_master_add_with_match(&pdev->dev, &msm_drm_ops, match);
+	ret = component_master_add_with_match(&pdev->dev, &msm_drm_ops, match);
+	/*
+	 * The component master bind can defer while dsi_phy/ctrl/display or
+	 * sde_rscc are still probing. The master is already registered at this
+	 * point, so returning -EPROBE_DEFER here would make the platform probe
+	 * re-run msm_drm_device_init()/component_master_add_with_match() and
+	 * fail with -EINVAL. Keep the platform device bound and let the
+	 * component core retry the master bind when the last component binds.
+	 */
+	if (ret == -EPROBE_DEFER)
+		return 0;
+	return ret;
 }
 
 static int msm_pdev_remove(struct platform_device *pdev)
@@ -2309,9 +2341,17 @@ static struct platform_driver msm_platform_driver = {
 
 static int __init msm_drm_register(void)
 {
+	int ret;
+
 	if (!modeset)
 		return -EINVAL;
 
+	/* The original M81 driver owns KTZ8866 within msm_drm. Register the
+	 * genuine controller before panels can request their external backlight.
+	 */
+	ret = liuqin_backlight_register();
+	if (ret)
+		return ret;
 	DBG("init");
 	sde_rsc_rpmh_register();
 	sde_rsc_register();
@@ -2340,6 +2380,7 @@ static void __exit msm_drm_unregister(void)
 	msm_hdcp_unregister();
 	dp_display_unregister();
 	dsi_display_unregister();
+	liuqin_backlight_unregister();
 	sde_rsc_unregister();
 	platform_driver_unregister(&msm_platform_driver);
 }

@@ -6,7 +6,7 @@
 #include <linux/of.h>
 #include <linux/pm_qos.h>
 #include <linux/platform_device.h>
-#include <linux/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_scm.h>
 #include "msm_cvp_debug.h"
 #include "cvp_comm_def.h"
 #include "cvp_core_hfi.h"
@@ -18,10 +18,12 @@
 
 #define MAX_FIRMWARE_NAME_SIZE 128
 
-static int __load_fw_to_memory(struct platform_device *pdev,
-		const char *fw_name)
+static int __load_fw_to_memory(struct iris_hfi_device *device)
 {
 	int rc = 0;
+	int cleanup_rc;
+	struct platform_device *pdev = device->res->pdev;
+	const char *fw_name = device->res->fw_name;
 	const struct firmware *firmware = NULL;
 	char firmware_name[MAX_FIRMWARE_NAME_SIZE] = {0};
 	struct device_node *node = NULL;
@@ -30,7 +32,7 @@ static int __load_fw_to_memory(struct platform_device *pdev,
 	size_t res_size = 0;
 	ssize_t fw_size = 0;
 	void *virt = NULL;
-	int pas_id = 0;
+	u32 pas_id = 0;
 
 	if (!fw_name || !(*fw_name) || !pdev) {
 		dprintk(CVP_ERR, "%s: Invalid inputs\n", __func__);
@@ -49,6 +51,10 @@ static int __load_fw_to_memory(struct platform_device *pdev,
 				__func__, rc);
 		goto exit;
 	}
+	if (!pas_id || pas_id > INT_MAX) {
+		rc = -EINVAL;
+		goto exit;
+	}
 
 	node = of_parse_phandle(pdev->dev.of_node, "memory-region", 0);
 	if (!node) {
@@ -59,6 +65,7 @@ static int __load_fw_to_memory(struct platform_device *pdev,
 	}
 
 	rc = of_address_to_resource(node, 0, &res);
+	of_node_put(node);
 	if (rc) {
 		dprintk(CVP_ERR,
 			"%s: error %d getting \"memory-region\" resource\n",
@@ -67,6 +74,10 @@ static int __load_fw_to_memory(struct platform_device *pdev,
 	}
 	phys = res.start;
 	res_size = (size_t)resource_size(&res);
+	if (!res_size) {
+		rc = -EINVAL;
+		goto exit;
+	}
 
 	rc = request_firmware(&firmware, firmware_name, &pdev->dev);
 	if (rc) {
@@ -76,10 +87,10 @@ static int __load_fw_to_memory(struct platform_device *pdev,
 	}
 
 	fw_size = qcom_mdt_get_size(firmware);
-	if (fw_size < 0 || res_size < (size_t)fw_size) {
-		rc = -EINVAL;
+	if (fw_size <= 0 || res_size < (size_t)fw_size) {
+		rc = fw_size < 0 ? fw_size : -EINVAL;
 		dprintk(CVP_ERR,
-			"%s: Corrupted fw image. Alloc size: %lu, fw size: %ld",
+			"%s: Corrupted fw image. Alloc size: %zu, fw size: %zd\n",
 				__func__, res_size, fw_size);
 		goto exit;
 	}
@@ -92,31 +103,45 @@ static int __load_fw_to_memory(struct platform_device *pdev,
 		goto exit;
 	}
 
+	/* Keep ownership until PAS shutdown, including a failed load/auth. */
+	device->resources.fw.cookie = pas_id;
+	device->resources.fw_mem = virt;
+	device->resources.fw_mem_size = res_size;
+	virt = NULL;
 	rc = qcom_mdt_load(&pdev->dev, firmware, firmware_name,
-			pas_id, virt, phys, res_size, NULL);
+			pas_id, device->resources.fw_mem, phys, res_size, NULL);
 	if (rc) {
 		dprintk(CVP_ERR, "%s: error %d loading \"%s\"\n",
 				__func__, rc, firmware_name);
-		goto exit;
+		goto shutdown;
 	}
 	rc = qcom_scm_pas_auth_and_reset(pas_id);
 	if (rc) {
 		dprintk(CVP_ERR, "%s: error %d authenticating \"%s\"\n",
 				__func__, rc, firmware_name);
-		goto exit;
+		goto shutdown;
 	}
-	rc = md_eva_static_dump_register("evafwdata", (uintptr_t)virt, phys, EVAFW_IMAGE_SIZE);
-	if (rc) {
-		dprintk(CVP_ERR, "%s: error %d in dumping \"%s\"\n",
-				__func__, rc, firmware_name);
+	device->resources.fw_authenticated = true;
+	cleanup_rc = md_eva_static_dump_register("evafwdata",
+			(uintptr_t)device->resources.fw_mem, phys,
+			min_t(size_t, res_size, EVAFW_IMAGE_SIZE));
+	if (cleanup_rc) {
+		dprintk(CVP_WARN, "%s: minidump registration failed: %d\n",
+				__func__, cleanup_rc);
+	} else {
+		device->resources.fw_dump_registered = true;
 	}
 
-	memunmap(virt);
 	release_firmware(firmware);
 	dprintk(CVP_CORE, "%s: firmware \"%s\" loaded successfully\n",
 			__func__, firmware_name);
-	return pas_id;
+	return 0;
 
+shutdown:
+	cleanup_rc = unload_cvp_fw_impl(device);
+	if (cleanup_rc)
+		dprintk(CVP_ERR, "%s: PAS cleanup failed: %d (load error %d)\n",
+			__func__, cleanup_rc, rc);
 exit:
 	if (virt)
 		memunmap(virt);
@@ -127,25 +152,39 @@ exit:
 
 int load_cvp_fw_impl(struct iris_hfi_device *device)
 {
-	int rc = 0;
+	if (!device || !device->res || !device->res->pdev)
+		return -EINVAL;
+	if (device->resources.fw.cookie)
+		return device->resources.fw_authenticated ? 0 : -EBUSY;
+	if (device->resources.fw_mem)
+		return -EBUSY;
 
-	if (!device->resources.fw.cookie) {
-		device->resources.fw.cookie =
-			__load_fw_to_memory(device->res->pdev,
-			device->res->fw_name);
-		if (device->resources.fw.cookie <= 0) {
-			dprintk(CVP_ERR, "Failed to download firmware\n");
-			device->resources.fw.cookie = 0;
-			rc = -ENOMEM;
-		}
-	}
-	return rc;
+	return __load_fw_to_memory(device);
 }
 
 int unload_cvp_fw_impl(struct iris_hfi_device *device)
 {
-	qcom_scm_pas_shutdown(device->resources.fw.cookie);
-	device->resources.fw.cookie = 0;
-	md_eva_static_dump_unregister();
+	int rc;
+
+	if (!device)
+		return -EINVAL;
+	if (device->resources.fw.cookie) {
+		rc = qcom_scm_pas_shutdown(device->resources.fw.cookie);
+		if (rc)
+			return rc;
+		device->resources.fw.cookie = 0;
+		device->resources.fw_authenticated = false;
+	}
+	if (device->resources.fw_dump_registered) {
+		rc = md_eva_static_dump_unregister();
+		if (rc)
+			return rc;
+		device->resources.fw_dump_registered = false;
+	}
+	if (device->resources.fw_mem) {
+		memunmap(device->resources.fw_mem);
+		device->resources.fw_mem = NULL;
+		device->resources.fw_mem_size = 0;
+	}
 	return 0;
 }

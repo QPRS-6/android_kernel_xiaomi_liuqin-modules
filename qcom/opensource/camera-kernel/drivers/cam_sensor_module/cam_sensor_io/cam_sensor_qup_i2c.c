@@ -6,6 +6,7 @@
 #include "cam_sensor_cmn_header.h"
 #include "cam_sensor_i2c.h"
 #include "cam_sensor_io.h"
+#include <linux/delay.h>
 
 #define I2C_REG_MAX_BUF_SIZE   8
 

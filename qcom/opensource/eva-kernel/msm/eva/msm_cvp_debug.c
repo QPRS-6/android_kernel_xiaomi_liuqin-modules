@@ -50,7 +50,7 @@ static int core_info_open(struct inode *inode, struct file *file)
 	return 0;
 }
 
-static u32 write_str(char *buffer,
+static __printf(3, 4) u32 write_str(char *buffer,
 		size_t size, const char *fmt, ...)
 {
 	va_list args;
@@ -97,9 +97,9 @@ static ssize_t core_info_read(struct file *file, char __user *buf,
 	}
 
 	cur += write_str(cur, end - cur,
-		"FW version : %s\n", &fw_info.version);
+		"FW version : %s\n", fw_info.version);
 	cur += write_str(cur, end - cur,
-		"base addr: 0x%x\n", fw_info.base_addr);
+		"base addr: %pa\n", &fw_info.base_addr);
 	cur += write_str(cur, end - cur,
 		"register_base: 0x%x\n", fw_info.register_base);
 	cur += write_str(cur, end - cur,

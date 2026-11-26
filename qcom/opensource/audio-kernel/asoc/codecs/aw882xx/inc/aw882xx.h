@@ -147,6 +147,7 @@ struct aw882xx {
 	unsigned char allow_pw;		/* allow power */
 	int reset_gpio;
 	int irq_gpio;
+	bool irq_requested;
 
 #ifndef CONFIG_TARGET_PRODUCT_ZIYI
 	int spksw_gpio;

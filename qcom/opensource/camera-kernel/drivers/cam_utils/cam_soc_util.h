@@ -224,6 +224,7 @@ struct cam_hw_soc_info {
 	const char                     *irq_name;
 	const char                     *label_name;
 	struct resource                *irq_line;
+	struct resource                 mapped_irq_resource;
 	void                           *irq_data;
 	const char                     *compatible;
 

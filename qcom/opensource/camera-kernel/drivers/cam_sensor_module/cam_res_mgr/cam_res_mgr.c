@@ -10,10 +10,12 @@
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/gpio.h>
+#include <linux/of_gpio.h>
 #include "cam_debug_util.h"
 #include "cam_res_mgr_api.h"
 #include "cam_res_mgr_private.h"
 #include "camera_main.h"
+#include <linux/pinctrl/consumer.h>
 
 static struct cam_res_mgr *cam_res;
 
@@ -369,7 +371,8 @@ static int cam_res_mgr_shared_pinctrl_select_state(
 			idx);
 		rc = pinctrl_select_state(cam_res->pinctrl,
 			cam_res->pctrl_res[idx].active);
-		cam_res->pctrl_res[idx].pstatus = PINCTRL_STATUS_ACTIVE;
+		if (!rc)
+			cam_res->pctrl_res[idx].pstatus = PINCTRL_STATUS_ACTIVE;
 	} else if (!active &&
 		(cam_res->pctrl_res[idx].pstatus == PINCTRL_STATUS_ACTIVE)) {
 		CAM_DBG(CAM_RES,
@@ -377,7 +380,8 @@ static int cam_res_mgr_shared_pinctrl_select_state(
 			idx);
 		rc = pinctrl_select_state(cam_res->pinctrl,
 			cam_res->pctrl_res[idx].suspend);
-		cam_res->pctrl_res[idx].pstatus = PINCTRL_STATUS_SUSPEND;
+		if (!rc)
+			cam_res->pctrl_res[idx].pstatus = PINCTRL_STATUS_SUSPEND;
 	}
 
 	return rc;
@@ -443,6 +447,8 @@ int cam_res_mgr_gpio_request(struct device *dev, uint gpio,
 	int                          pctrl_idx = -1;
 	struct cam_gpio_res         *gpio_res = NULL;
 
+	if (!cam_res)
+		return gpio_request_one(gpio, flags, label);
 	mutex_lock(&cam_res->gpio_res_lock);
 	if (cam_res && cam_res->shared_gpio_enabled) {
 		gpio_res = cam_res_mgr_find_if_gpio_in_list(gpio);
@@ -483,6 +489,7 @@ int cam_res_mgr_gpio_request(struct device *dev, uint gpio,
 		gpio_res = kzalloc(sizeof(struct cam_gpio_res), GFP_KERNEL);
 		if (!gpio_res) {
 			rc = -ENOMEM;
+			gpio_free(gpio);
 			goto end;
 		}
 		gpio_res->gpio = gpio;
@@ -493,6 +500,7 @@ int cam_res_mgr_gpio_request(struct device *dev, uint gpio,
 		rc = cam_res_mgr_add_device(dev, gpio_res);
 		if (rc) {
 			kfree(gpio_res);
+			gpio_free(gpio);
 			goto end;
 		}
 
@@ -511,11 +519,13 @@ int cam_res_mgr_gpio_request(struct device *dev, uint gpio,
 			CAM_ERR(CAM_RES,
 				"pctrl_gpio: %u not found", gpio);
 			rc = -EINVAL;
-			goto end;
+			goto unwind_new;
 		}
 
 		/* Update Pinctrl state to active */
-		cam_res_mgr_shared_pinctrl_select_state(pctrl_idx, true);
+		rc = cam_res_mgr_shared_pinctrl_select_state(pctrl_idx, true);
+		if (rc)
+			goto unwind_new;
 	}
 
 	if (gpio_found && cam_res
@@ -539,7 +549,18 @@ int cam_res_mgr_gpio_request(struct device *dev, uint gpio,
 			}
 		}
 	}
+	goto end;
+unwind_new:
+	if (gpio_res) {
+		struct cam_dev_res *dev_res = list_first_entry(&gpio_res->dev_list,
+			struct cam_dev_res, list);
 
+		list_del_init(&dev_res->list);
+		kfree(dev_res);
+		list_del_init(&gpio_res->list);
+		kfree(gpio_res);
+	}
+	gpio_free(gpio);
 end:
 	mutex_unlock(&cam_res->gpio_res_lock);
 	return rc;
@@ -581,6 +602,10 @@ static void cam_res_mgr_gpio_free(struct device *dev, uint gpio)
 	bool                   is_shared_pctrl_gpio = false;
 	int                    pctrl_idx = -1;
 
+	if (!cam_res) {
+		gpio_free(gpio);
+		return;
+	}
 	is_shared_pctrl_gpio =
 			cam_res_mgr_gpio_is_in_shared_pctrl_gpio(gpio);
 
@@ -726,7 +751,7 @@ static int cam_res_mgr_shared_pinctrl_init(
 	cam_res->pinctrl = devm_pinctrl_get(dev);
 	if (IS_ERR_OR_NULL(cam_res->pinctrl)) {
 		CAM_ERR(CAM_RES, "Pinctrl not available");
-		return -EINVAL;
+		return cam_res->pinctrl ? PTR_ERR(cam_res->pinctrl) : -ENODEV;
 	}
 
 	for (i = 0; i < dt->num_shared_pctrl_gpio; i++) {
@@ -747,18 +772,18 @@ static int cam_res_mgr_shared_pinctrl_init(
 		cam_res->pctrl_res[i].active =
 			pinctrl_lookup_state(cam_res->pinctrl,
 			pctrl_active);
-		if (IS_ERR_OR_NULL(cam_res->pctrl_res[i].active)) {
+		if (IS_ERR(cam_res->pctrl_res[i].active)) {
 			CAM_ERR(CAM_RES,
-				"Failed to get the active state pinctrl handle");
-			return -EINVAL;
+				"Failed to get pinctrl state %s", pctrl_active);
+			return PTR_ERR(cam_res->pctrl_res[i].active);
 		}
 		cam_res->pctrl_res[i].suspend =
 			pinctrl_lookup_state(cam_res->pinctrl,
 			pctrl_suspend);
-		if (IS_ERR_OR_NULL(cam_res->pctrl_res[i].active)) {
+		if (IS_ERR(cam_res->pctrl_res[i].suspend)) {
 			CAM_ERR(CAM_RES,
-				"Failed to get the active state pinctrl handle");
-			return -EINVAL;
+				"Failed to get pinctrl state %s", pctrl_suspend);
+			return PTR_ERR(cam_res->pctrl_res[i].suspend);
 		}
 		cam_res->pctrl_res[i].pstatus = PINCTRL_STATUS_GOT;
 	}
@@ -776,13 +801,18 @@ static int cam_res_mgr_parse_dt_shared_gpio(
 	struct cam_res_mgr_dt *dt = &cam_res->dt;
 
 	of_node = dev->of_node;
+	dt->num_shared_gpio = 0;
+	if (!of_find_property(of_node, "gpios-shared", NULL))
+		return 0;
 	dt->num_shared_gpio = of_property_count_u32_elems(of_node,
 		"gpios-shared");
 
-	if (dt->num_shared_gpio <= 0) {
+	if (dt->num_shared_gpio < 0)
+		return dt->num_shared_gpio;
+	if (!dt->num_shared_gpio) {
 		CAM_DBG(CAM_RES,
 			"Not found any shared gpio");
-		return -ENODEV;
+		return 0;
 	}
 
 	if (dt->num_shared_gpio >= MAX_SHARED_GPIO_SIZE) {
@@ -797,7 +827,7 @@ static int cam_res_mgr_parse_dt_shared_gpio(
 		dt->shared_gpio, dt->num_shared_gpio);
 	if (rc) {
 		CAM_ERR(CAM_RES, "Get shared gpio array failed.");
-		return -EINVAL;
+		return rc;
 	}
 
 	return rc;
@@ -812,13 +842,24 @@ static int cam_res_mgr_parse_dt_shared_pinctrl_gpio(
 	struct cam_res_mgr_dt *dt = &cam_res->dt;
 
 	of_node = dev->of_node;
-	dt->num_shared_pctrl_gpio = of_property_count_u32_elems(of_node,
-		"gpios-shared-pinctrl");
+	dt->num_shared_pctrl_gpio = 0;
+	if (!of_find_property(of_node, "shared-pinctrl-gpios", NULL) &&
+	    !of_find_property(of_node, "gpios-shared-pinctrl", NULL))
+		return 0;
+	/* New bindings carry provider-relative pins, not old global GPIO IDs. */
+	if (of_find_property(of_node, "shared-pinctrl-gpios", NULL))
+		dt->num_shared_pctrl_gpio = of_count_phandle_with_args(of_node,
+			"shared-pinctrl-gpios", "#gpio-cells");
+	else
+		dt->num_shared_pctrl_gpio = of_property_count_u32_elems(of_node,
+			"gpios-shared-pinctrl");
+	if (dt->num_shared_pctrl_gpio < 0)
+		return dt->num_shared_pctrl_gpio;
 
-	if (dt->num_shared_pctrl_gpio <= 0) {
+	if (!dt->num_shared_pctrl_gpio) {
 		CAM_DBG(CAM_RES,
 			"Not found any shared pinctrl res");
-		return -ENODEV;
+		return 0;
 	}
 
 	if (dt->num_shared_pctrl_gpio >= MAX_SHARED_PCTRL_GPIO_SIZE) {
@@ -842,11 +883,22 @@ static int cam_res_mgr_parse_dt_shared_pinctrl_gpio(
 	CAM_INFO(CAM_RES,
 		"number of pctrl_gpio: %d", dt->num_shared_pctrl_gpio);
 
-	rc = of_property_read_u32_array(of_node, "gpios-shared-pinctrl",
-		dt->shared_pctrl_gpio, dt->num_shared_pctrl_gpio);
-	if (rc) {
-		CAM_ERR(CAM_RES, "Get shared pinctrl gpio array failed.");
-		return -EINVAL;
+	if (of_find_property(of_node, "shared-pinctrl-gpios", NULL)) {
+		for (i = 0; i < dt->num_shared_pctrl_gpio; i++) {
+			rc = of_get_named_gpio(of_node, "shared-pinctrl-gpios", i);
+			if (rc < 0)
+				return rc;
+			if (!gpio_is_valid(rc))
+				return -EINVAL;
+			dt->shared_pctrl_gpio[i] = rc;
+		}
+	} else {
+		rc = of_property_read_u32_array(of_node, "gpios-shared-pinctrl",
+			dt->shared_pctrl_gpio, dt->num_shared_pctrl_gpio);
+		if (rc) {
+			CAM_ERR(CAM_RES, "Get shared pinctrl gpio array failed.");
+			return rc;
+		}
 	}
 
 	for (i = 0; i < pinctrl_name_nodes; i++) {
@@ -871,28 +923,13 @@ static int cam_res_mgr_parse_dt(struct device *dev)
 	int rc = 0;
 
 	rc = cam_res_mgr_parse_dt_shared_gpio(dev);
-	if (rc) {
-		if (rc == -ENODEV) {
-			CAM_DBG(CAM_RES,
-				"Shared GPIO resources not available");
-		} else {
-			CAM_ERR(CAM_RES,
-				"Shared gpio parsing failed: rc: %d", rc);
-			return rc;
-		}
-	}
+	if (rc)
+		return rc;
 
 	rc = cam_res_mgr_parse_dt_shared_pinctrl_gpio(dev);
-	if (rc) {
-		if (rc == -ENODEV) {
-			CAM_DBG(CAM_RES,
-				"Pinctrl shared resources not available");
-		} else {
-			CAM_ERR(CAM_RES,  "Pinctrl parsing failed: rc: %d",
-				rc);
-			return rc;
-		}
-	} else {
+	if (rc)
+		return rc;
+	if (cam_res->dt.num_shared_pctrl_gpio > 0) {
 		/* When shared pinctrl is detected do the init */
 		rc = cam_res_mgr_shared_pinctrl_init(dev);
 		if (rc) {
@@ -923,6 +960,7 @@ static int cam_res_mgr_component_bind(struct device *dev,
 		CAM_ERR(CAM_RES,
 			"Error in parsing device tree, rc: %d", rc);
 		kfree(cam_res);
+		cam_res = NULL;
 		return rc;
 	}
 

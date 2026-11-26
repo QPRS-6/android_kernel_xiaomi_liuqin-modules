@@ -162,7 +162,8 @@ int msm_vidc_query_ctrl(void *instance, struct v4l2_queryctrl *q_ctrl)
 
 	ctrl = v4l2_ctrl_find(&inst->ctrl_handler, q_ctrl->id);
 	if (!ctrl) {
-		i_vpr_e(inst, "%s: get_ctrl failed for id %d\n",
+		/* Unsupported controls are a normal V4L2 query result. */
+		i_vpr_l(inst, "%s: control %d is not exposed\n",
 			__func__, q_ctrl->id);
 		return -EINVAL;
 	}
@@ -193,7 +194,8 @@ int msm_vidc_query_menu(void *instance, struct v4l2_querymenu *qmenu)
 
 	ctrl = v4l2_ctrl_find(&inst->ctrl_handler, qmenu->id);
 	if (!ctrl) {
-		i_vpr_e(inst, "%s: get_ctrl failed for id %d\n",
+		/* Unsupported menu controls are a normal V4L2 query result. */
+		i_vpr_l(inst, "%s: control %d is not exposed\n",
 			__func__, qmenu->id);
 		return -EINVAL;
 	}
@@ -209,7 +211,7 @@ int msm_vidc_query_menu(void *instance, struct v4l2_querymenu *qmenu)
 		rc = -EINVAL;
 
 	i_vpr_h(inst,
-		"%s: ctrl: %s: min %lld, max %lld, menu_skip_mask %#x, qmenu: id %u, index %d, %s\n",
+		"%s: ctrl: %s: min %lld, max %lld, menu_skip_mask %#llx, qmenu: id %u, index %d, %s\n",
 		__func__, ctrl->name, ctrl->minimum, ctrl->maximum,
 		ctrl->menu_skip_mask, qmenu->id, qmenu->index,
 		rc ? "not supported" : "supported");

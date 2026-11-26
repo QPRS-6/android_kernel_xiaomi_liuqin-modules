@@ -5,7 +5,10 @@
  */
 
 #include <linux/iommu.h>
+#include <linux/version.h>
+#if (KERNEL_VERSION(6, 0, 0) > LINUX_VERSION_CODE)
 #include <linux/dma-iommu.h>
+#endif
 #include <linux/of.h>
 #include <linux/sort.h>
 #include <linux/of_address.h>
@@ -687,13 +690,18 @@ static int msm_vidc_read_resources_from_dt(struct platform_device *pdev)
 	INIT_LIST_HEAD(&dt->context_banks);
 
 	kres = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	dt->register_base = kres ? kres->start : -1;
-	dt->register_size = kres ? (kres->end + 1 - kres->start) : -1;
+	if (!kres || !resource_size(kres) || resource_size(kres) > U32_MAX)
+		return -EINVAL;
+	dt->register_base = kres->start;
+	dt->register_size = resource_size(kres);
 	d_vpr_h("%s: register base %pa, size %#x\n",
 		__func__, &dt->register_base, dt->register_size);
 
-	kres = platform_get_resource(pdev, IORESOURCE_IRQ, 0);
-	dt->irq = kres ? kres->start : -1;
+	/* OF IRQs are mapped lazily in 6.6, not prefilled in resource[]. */
+	rc = platform_get_irq(pdev, 0);
+	if (rc < 0)
+		return rc;
+	dt->irq = rc;
 	d_vpr_h("%s: irq %d\n", __func__, dt->irq);
 
 	rc = msm_vidc_load_fw_name(core);
@@ -775,7 +783,7 @@ static int msm_vidc_setup_context_bank(struct msm_vidc_core *core,
 		struct context_bank_info *cb, struct device *dev)
 {
 	int rc = 0;
-	struct bus_type *bus;
+	const struct bus_type *bus;
 
 	if (!core || !dev || !cb) {
 		d_vpr_e("%s: Invalid Input params\n", __func__);
@@ -793,7 +801,7 @@ static int msm_vidc_setup_context_bank(struct msm_vidc_core *core,
 	cb->domain = iommu_get_domain_for_dev(cb->dev);
 	if (IS_ERR_OR_NULL(cb->domain)) {
 		d_vpr_e("%s: failed to get domain\n", __func__);
-		rc = PTR_ERR(cb->domain) ? PTR_ERR(cb->domain) : -ENODEV;
+		rc = cb->domain ? PTR_ERR(cb->domain) : -EPROBE_DEFER;
 		goto remove_cb;
 	}
 
@@ -801,7 +809,19 @@ static int msm_vidc_setup_context_bank(struct msm_vidc_core *core,
 	 * When memory is fragmented, below configuration increases the
 	 * possibility to get a mapping for buffer in the configured CB.
 	 */
-	iommu_dma_enable_best_fit_algo(cb->dev);
+#if (KERNEL_VERSION(6, 0, 0) > LINUX_VERSION_CODE)
+	rc = iommu_dma_enable_best_fit_algo(cb->dev);
+	if (rc)
+		goto remove_cb;
+#else
+	/* qcom_iommu_util selects Cape VIDC best-fit at domain creation. */
+	if (!of_machine_is_compatible("qcom,cape") &&
+	    !of_property_read_bool(dev->of_node, "qcom,iova-best-fit")) {
+		dev_err(dev, "context bank has no 6.6 best-fit policy\n");
+		rc = -EINVAL;
+		goto remove_cb;
+	}
+#endif
 
 	/*
 	 * configure device segment size and segment boundary to ensure
@@ -811,8 +831,16 @@ static int msm_vidc_setup_context_bank(struct msm_vidc_core *core,
 	if (!dev->dma_parms)
 		dev->dma_parms =
 			devm_kzalloc(dev, sizeof(*dev->dma_parms), GFP_KERNEL);
-	dma_set_max_seg_size(dev, (unsigned int)DMA_BIT_MASK(32));
-	dma_set_seg_boundary(dev, (unsigned long)DMA_BIT_MASK(64));
+	if (!dev->dma_parms) {
+		rc = -ENOMEM;
+		goto remove_cb;
+	}
+	rc = dma_set_max_seg_size(dev, (unsigned int)DMA_BIT_MASK(32));
+	if (rc)
+		goto remove_cb;
+	rc = dma_set_seg_boundary(dev, (unsigned long)DMA_BIT_MASK(64));
+	if (rc)
+		goto remove_cb;
 
 	d_vpr_h("Attached %s and created mapping\n", dev_name(dev));
 	d_vpr_h(
@@ -848,7 +876,7 @@ static int msm_vidc_populate_context_bank(struct device *dev,
 	rc = of_property_read_string(np, "label", &cb->name);
 	if (rc) {
 		d_vpr_h("Failed to read cb label from device tree\n");
-		rc = 0;
+		goto err_setup_cb;
 	}
 
 	d_vpr_h("%s: context bank has name %s\n", __func__, cb->name);
@@ -882,6 +910,7 @@ static int msm_vidc_populate_context_bank(struct device *dev,
 
 	iommu_set_fault_handler(cb->domain,
 		msm_vidc_smmu_fault_handler, (void *)core);
+	dev_set_drvdata(dev, cb);
 
 	return 0;
 
@@ -918,6 +947,56 @@ int msm_vidc_read_context_bank_resources_from_dt(struct platform_device *pdev)
 		d_vpr_h("Successfully probed context bank\n");
 
 	return rc;
+}
+
+int msm_vidc_remove_context_bank(struct platform_device *pdev)
+{
+	struct context_bank_info *cb = dev_get_drvdata(&pdev->dev);
+
+	if (!cb)
+		return 0;
+	iommu_set_fault_handler(cb->domain, NULL, NULL);
+	list_del_init(&cb->list);
+	dev_set_drvdata(&pdev->dev, NULL);
+	return 0;
+}
+
+int msm_vidc_check_context_banks(struct platform_device *pdev)
+{
+	struct msm_vidc_core *core = dev_get_drvdata(&pdev->dev);
+	struct device_node *child;
+	struct context_bank_info *cb;
+	const char *label;
+	bool found;
+	int rc, count = 0;
+
+	if (!core || !core->dt)
+		return -EINVAL;
+
+	for_each_available_child_of_node(pdev->dev.of_node, child) {
+		if (!of_device_is_compatible(child, "qcom,msm-vidc,context-bank"))
+			continue;
+		rc = of_property_read_string(child, "label", &label);
+		if (rc) {
+			of_node_put(child);
+			return rc;
+		}
+		found = false;
+		list_for_each_entry(cb, &core->dt->context_banks, list) {
+			if (!strcmp(cb->name, label) && cb->domain &&
+			    dev_get_drvdata(cb->dev) == cb) {
+				found = true;
+				break;
+			}
+		}
+		if (!found) {
+			dev_err(&pdev->dev, "context bank %s is not bound\n", label);
+			of_node_put(child);
+			return -EPROBE_DEFER;
+		}
+		count++;
+	}
+	return count ? 0 : -ENODEV;
 }
 
 void msm_vidc_deinit_dt(struct platform_device *pdev)

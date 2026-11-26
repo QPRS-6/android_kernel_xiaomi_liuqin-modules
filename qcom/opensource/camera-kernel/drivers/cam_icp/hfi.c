@@ -357,8 +357,11 @@ int hfi_cmd_ubwc_config(uint32_t *ubwc_cfg)
 	uint8_t *prop;
 	struct hfi_cmd_prop *dbg_prop;
 	uint32_t size = 0;
+	int rc;
 
-	size = sizeof(struct hfi_cmd_prop) +
+	if (!ubwc_cfg)
+		return -EINVAL;
+	size = offsetof(struct hfi_cmd_prop, prop_data) + sizeof(uint32_t) +
 		sizeof(struct hfi_cmd_ubwc_cfg);
 
 	CAM_DBG(CAM_HFI,
@@ -377,10 +380,10 @@ int hfi_cmd_ubwc_config(uint32_t *ubwc_cfg)
 	dbg_prop->prop_data[1] = ubwc_cfg[0];
 	dbg_prop->prop_data[2] = ubwc_cfg[1];
 
-	hfi_write_cmd(prop);
+	rc = hfi_write_cmd(prop);
 	kfree(prop);
 
-	return 0;
+	return rc;
 }
 
 int hfi_cmd_ubwc_config_ext(uint32_t *ubwc_ipe_cfg,
@@ -389,8 +392,11 @@ int hfi_cmd_ubwc_config_ext(uint32_t *ubwc_ipe_cfg,
 	uint8_t *prop;
 	struct hfi_cmd_prop *dbg_prop;
 	uint32_t size = 0;
+	int rc;
 
-	size = sizeof(struct hfi_cmd_prop) +
+	if (!ubwc_ipe_cfg || !ubwc_bps_cfg)
+		return -EINVAL;
+	size = offsetof(struct hfi_cmd_prop, prop_data) + sizeof(uint32_t) +
 		sizeof(struct hfi_cmd_ubwc_cfg_ext);
 
 	CAM_DBG(CAM_HFI,
@@ -412,10 +418,10 @@ int hfi_cmd_ubwc_config_ext(uint32_t *ubwc_ipe_cfg,
 	dbg_prop->prop_data[3] = ubwc_ipe_cfg[0];
 	dbg_prop->prop_data[4] = ubwc_ipe_cfg[1];
 
-	hfi_write_cmd(prop);
+	rc = hfi_write_cmd(prop);
 	kfree(prop);
 
-	return 0;
+	return rc;
 }
 
 
@@ -424,8 +430,9 @@ int hfi_enable_ipe_bps_pc(bool enable, uint32_t core_info)
 	uint8_t *prop;
 	struct hfi_cmd_prop *dbg_prop;
 	uint32_t size = 0;
+	int rc;
 
-	size = sizeof(struct hfi_cmd_prop) +
+	size = offsetof(struct hfi_cmd_prop, prop_data) + sizeof(uint32_t) +
 		sizeof(struct hfi_ipe_bps_pc);
 
 	prop = kzalloc(size, GFP_KERNEL);
@@ -440,10 +447,10 @@ int hfi_enable_ipe_bps_pc(bool enable, uint32_t core_info)
 	dbg_prop->prop_data[1] = enable;
 	dbg_prop->prop_data[2] = core_info;
 
-	hfi_write_cmd(prop);
+	rc = hfi_write_cmd(prop);
 	kfree(prop);
 
-	return 0;
+	return rc;
 }
 
 int hfi_set_debug_level(u64 icp_dbg_type, uint32_t lvl)
@@ -451,6 +458,7 @@ int hfi_set_debug_level(u64 icp_dbg_type, uint32_t lvl)
 	uint8_t *prop;
 	struct hfi_cmd_prop *dbg_prop;
 	uint32_t size = 0, val;
+	int rc;
 
 	val = HFI_DEBUG_MSG_LOW |
 		HFI_DEBUG_MSG_MEDIUM |
@@ -467,7 +475,7 @@ int hfi_set_debug_level(u64 icp_dbg_type, uint32_t lvl)
 	if (g_hfi)
 		g_hfi->dbg_lvl = lvl;
 
-	size = sizeof(struct hfi_cmd_prop) +
+	size = offsetof(struct hfi_cmd_prop, prop_data) + sizeof(uint32_t) +
 		sizeof(struct hfi_debug);
 
 	prop = kzalloc(size, GFP_KERNEL);
@@ -481,11 +489,11 @@ int hfi_set_debug_level(u64 icp_dbg_type, uint32_t lvl)
 	dbg_prop->prop_data[0] = HFI_PROP_SYS_DEBUG_CFG;
 	dbg_prop->prop_data[1] = lvl;
 	dbg_prop->prop_data[2] = icp_dbg_type;
-	hfi_write_cmd(prop);
+	rc = hfi_write_cmd(prop);
 
 	kfree(prop);
 
-	return 0;
+	return rc;
 }
 
 int hfi_set_fw_dump_level(uint32_t lvl)
@@ -493,10 +501,11 @@ int hfi_set_fw_dump_level(uint32_t lvl)
 	uint8_t *prop = NULL;
 	struct hfi_cmd_prop *fw_dump_level_switch_prop = NULL;
 	uint32_t size = 0;
+	int rc;
 
 	CAM_DBG(CAM_HFI, "fw dump ENTER");
 
-	size = sizeof(struct hfi_cmd_prop) + sizeof(lvl);
+	size = offsetof(struct hfi_cmd_prop, prop_data) + 2 * sizeof(uint32_t);
 	prop = kzalloc(size, GFP_KERNEL);
 	if (!prop)
 		return -ENOMEM;
@@ -519,9 +528,9 @@ int hfi_set_fw_dump_level(uint32_t lvl)
 			 fw_dump_level_switch_prop->prop_data[0],
 			 fw_dump_level_switch_prop->prop_data[1]);
 
-	hfi_write_cmd(prop);
+	rc = hfi_write_cmd(prop);
 	kfree(prop);
-	return 0;
+	return rc;
 }
 
 int hfi_send_freq_info(int32_t freq)
@@ -529,16 +538,22 @@ int hfi_send_freq_info(int32_t freq)
 	uint8_t *prop = NULL;
 	struct hfi_cmd_prop *dbg_prop = NULL;
 	uint32_t size = 0;
+	int rc;
 
 	if (!g_hfi) {
-		CAM_ERR(CAM_HFI, "HFI interface not setup");
-		return -ENODEV;
+		/*
+		 * ICP clocks are enabled before the HFI interface exists; the
+		 * frequency notification is debug-only and will be sent once
+		 * the interface is up.  This is not a probe failure.
+		 */
+		CAM_DBG(CAM_HFI, "HFI interface not setup, skip freq info");
+		return 0;
 	}
 
 	if (!(g_hfi->dbg_lvl & HFI_DEBUG_MSG_PERF))
 		return -EINVAL;
 
-	size = sizeof(struct hfi_cmd_prop) + sizeof(freq);
+	size = offsetof(struct hfi_cmd_prop, prop_data) + 2 * sizeof(uint32_t);
 	prop = kzalloc(size, GFP_KERNEL);
 	if (!prop)
 		return -ENOMEM;
@@ -563,12 +578,12 @@ int hfi_send_freq_info(int32_t freq)
 			 dbg_prop->prop_data[1],
 			 g_hfi->dbg_lvl);
 
-	hfi_write_cmd(prop);
+	rc = hfi_write_cmd(prop);
 	kfree(prop);
-	return 0;
+	return rc;
 }
 
-void hfi_send_system_cmd(uint32_t type, uint64_t data, uint32_t size)
+int hfi_send_system_cmd(uint32_t type, uint64_t data, uint32_t size)
 {
 	switch (type) {
 	case HFI_CMD_SYS_INIT: {
@@ -578,7 +593,7 @@ void hfi_send_system_cmd(uint32_t type, uint64_t data, uint32_t size)
 
 		init.size = sizeof(struct hfi_cmd_sys_init);
 		init.pkt_type = type;
-		hfi_write_cmd(&init);
+		return hfi_write_cmd(&init);
 	}
 		break;
 	case HFI_CMD_SYS_PC_PREP: {
@@ -586,18 +601,19 @@ void hfi_send_system_cmd(uint32_t type, uint64_t data, uint32_t size)
 
 		prep.size = sizeof(struct hfi_cmd_pc_prep);
 		prep.pkt_type = type;
-		hfi_write_cmd(&prep);
+		return hfi_write_cmd(&prep);
 	}
 		break;
 	case HFI_CMD_SYS_SET_PROPERTY: {
-		struct hfi_cmd_prop prop;
+		uint32_t packet[4] = { };
+		struct hfi_cmd_prop *prop = (struct hfi_cmd_prop *)packet;
 
 		if ((uint32_t)data == (uint32_t)HFI_PROP_SYS_DEBUG_CFG) {
-			prop.size = sizeof(struct hfi_cmd_prop);
-			prop.pkt_type = type;
-			prop.num_prop = 1;
-			prop.prop_data[0] = HFI_PROP_SYS_DEBUG_CFG;
-			hfi_write_cmd(&prop);
+			prop->size = sizeof(packet);
+			prop->pkt_type = type;
+			prop->num_prop = 1;
+			prop->prop_data[0] = HFI_PROP_SYS_DEBUG_CFG;
+			return hfi_write_cmd(packet);
 		}
 	}
 		break;
@@ -609,7 +625,7 @@ void hfi_send_system_cmd(uint32_t type, uint64_t data, uint32_t size)
 		ping.size = sizeof(struct hfi_cmd_ping_pkt);
 		ping.pkt_type = type;
 		ping.user_data = (uint64_t)data;
-		hfi_write_cmd(&ping);
+		return hfi_write_cmd(&ping);
 	}
 		break;
 	case HFI_CMD_SYS_RESET: {
@@ -618,17 +634,17 @@ void hfi_send_system_cmd(uint32_t type, uint64_t data, uint32_t size)
 		reset.size = sizeof(struct hfi_cmd_sys_reset_pkt);
 		reset.pkt_type = type;
 		reset.user_data = (uint64_t)data;
-		hfi_write_cmd(&reset);
+		return hfi_write_cmd(&reset);
 	}
 		break;
 	case HFI_CMD_IPEBPS_CREATE_HANDLE: {
-		struct hfi_cmd_create_handle handle;
+		struct hfi_cmd_create_handle handle = { };
 
 		handle.size = sizeof(struct hfi_cmd_create_handle);
 		handle.pkt_type = type;
 		handle.handle_type = (uint32_t)data;
 		handle.user_data1 = 0;
-		hfi_write_cmd(&handle);
+		return hfi_write_cmd(&handle);
 	}
 		break;
 	case HFI_CMD_IPEBPS_ASYNC_COMMAND_INDIRECT:
@@ -637,6 +653,7 @@ void hfi_send_system_cmd(uint32_t type, uint64_t data, uint32_t size)
 		CAM_ERR(CAM_HFI, "command not supported :%d", type);
 		break;
 	}
+	return -EOPNOTSUPP;
 }
 
 

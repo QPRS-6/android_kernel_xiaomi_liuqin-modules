@@ -5,12 +5,14 @@
  */
 
 #include <linux/gpio.h>
+#include <linux/gpio/driver.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pinctrl/pinconf-generic.h>
 #include <linux/pinctrl/pinconf.h>
 #include <linux/pinctrl/pinmux.h>
+#include <linux/pinctrl/pinctrl.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/types.h>
@@ -22,9 +24,6 @@
 #include <dsp/digital-cdc-rsc-mgr.h>
 #include <linux/pm_runtime.h>
 #include <dsp/audio_notifier.h>
-
-#include "core.h"
-#include "pinctrl-utils.h"
 
 #define LPI_AUTO_SUSPEND_DELAY           100 /* delay in msec */
 #define LPI_AUTO_SUSPEND_DELAY_ERROR     1   /* delay in msec */
@@ -114,6 +113,7 @@ struct lpi_gpio_pad {
 struct lpi_gpio_state {
 	struct device       *dev;
 	struct pinctrl_dev  *ctrl;
+	struct pinctrl_desc *desc;
 	struct gpio_chip     chip;
 	char __iomem        *base;
 	struct clk          *lpass_core_hw_vote;
@@ -153,16 +153,18 @@ static int lpi_gpio_read(struct lpi_gpio_pad *pad, unsigned int addr)
 	struct lpi_gpio_state *state;
 	static DEFINE_RATELIMIT_STATE(rtl, 1 * HZ, 1);
 	if (lpi_dev == NULL)
-		return 0;
+		return -ENODEV;
 	state = dev_get_drvdata(lpi_dev);
 
 	if (!lpi_dev_up) {
 		if (__ratelimit(&rtl))
 			pr_err("%s: ADSP is down due to SSR, return\n",
 				   __func__);
-		return 0;
+		return -EHOSTDOWN;
 	}
-	pm_runtime_get_sync(lpi_dev);
+	ret = pm_runtime_resume_and_get(lpi_dev);
+	if (ret < 0)
+		return ret;
 	mutex_lock(&state->core_hw_vote_lock);
 	if (!state->core_hw_vote_status) {
 		if (__ratelimit(&rtl))
@@ -190,13 +192,15 @@ static int lpi_gpio_write(struct lpi_gpio_pad *pad, unsigned int addr,
 	int ret = 0;
 	static DEFINE_RATELIMIT_STATE(rtl, 1 * HZ, 1);
 	if (lpi_dev == NULL)
-		return 0;
+		return -ENODEV;
 	state = dev_get_drvdata(lpi_dev);
 
 	if (!lpi_dev_up) {
-		return 0;
+		return -EHOSTDOWN;
 	}
-	pm_runtime_get_sync(lpi_dev);
+	ret = pm_runtime_resume_and_get(lpi_dev);
+	if (ret < 0)
+		return ret;
 	mutex_lock(&state->core_hw_vote_lock);
 	if (!state->core_hw_vote_status) {
 		if (__ratelimit(&rtl))
@@ -216,14 +220,18 @@ err:
 
 static int lpi_gpio_get_groups_count(struct pinctrl_dev *pctldev)
 {
+	struct lpi_gpio_state *state = pinctrl_dev_get_drvdata(pctldev);
+
 	/* Every PIN is a group */
-	return pctldev->desc->npins;
+	return state->desc->npins;
 }
 
 static const char *lpi_gpio_get_group_name(struct pinctrl_dev *pctldev,
 					   unsigned int pin)
 {
-	return pctldev->desc->pins[pin].name;
+	struct lpi_gpio_state *state = pinctrl_dev_get_drvdata(pctldev);
+
+	return state->desc->pins[pin].name;
 }
 
 static int lpi_gpio_get_group_pins(struct pinctrl_dev *pctldev,
@@ -231,7 +239,9 @@ static int lpi_gpio_get_group_pins(struct pinctrl_dev *pctldev,
 				   const unsigned int **pins,
 				   unsigned int *num_pins)
 {
-	*pins = &pctldev->desc->pins[pin].number;
+	struct lpi_gpio_state *state = pinctrl_dev_get_drvdata(pctldev);
+
+	*pins = &state->desc->pins[pin].number;
 	*num_pins = 1;
 	return 0;
 }
@@ -241,7 +251,7 @@ static const struct pinctrl_ops lpi_gpio_pinctrl_ops = {
 	.get_group_name		= lpi_gpio_get_group_name,
 	.get_group_pins		= lpi_gpio_get_group_pins,
 	.dt_node_to_map		= pinconf_generic_dt_node_to_map_group,
-	.dt_free_map		= pinctrl_utils_free_map,
+	.dt_free_map		= pinconf_generic_dt_free_map,
 };
 
 static int lpi_gpio_get_functions_count(struct pinctrl_dev *pctldev)
@@ -260,26 +270,31 @@ static int lpi_gpio_get_function_groups(struct pinctrl_dev *pctldev,
 					const char *const **groups,
 					unsigned *const num_qgroups)
 {
+	struct lpi_gpio_state *state = pinctrl_dev_get_drvdata(pctldev);
+
 	*groups = lpi_gpio_groups;
-	*num_qgroups = pctldev->desc->npins;
+	*num_qgroups = state->desc->npins;
 	return 0;
 }
 
 static int lpi_gpio_set_mux(struct pinctrl_dev *pctldev, unsigned int function,
 			    unsigned int pin)
 {
+	struct lpi_gpio_state *state = pinctrl_dev_get_drvdata(pctldev);
 	struct lpi_gpio_pad *pad;
-	unsigned int val;
+	int val;
 
-	pad = pctldev->desc->pins[pin].drv_data;
+	pad = state->desc->pins[pin].drv_data;
 
 	if (pad != NULL) {
 		pad->function = function;
 
 		val = lpi_gpio_read(pad, LPI_GPIO_REG_VAL_CTL);
+		if (val < 0)
+			return val;
 		val &= ~(LPI_GPIO_REG_FUNCTION_MASK);
 		val |= pad->function << LPI_GPIO_REG_FUNCTION_SHIFT;
-		lpi_gpio_write(pad, LPI_GPIO_REG_VAL_CTL, val);
+		return lpi_gpio_write(pad, LPI_GPIO_REG_VAL_CTL, val);
 	}
 	return 0;
 }
@@ -294,11 +309,12 @@ static const struct pinmux_ops lpi_gpio_pinmux_ops = {
 static int lpi_config_get(struct pinctrl_dev *pctldev,
 			  unsigned int pin, unsigned long *config)
 {
+	struct lpi_gpio_state *state = pinctrl_dev_get_drvdata(pctldev);
 	unsigned int param = pinconf_to_config_param(*config);
 	struct lpi_gpio_pad *pad;
 	unsigned int arg;
 
-	pad = pctldev->desc->pins[pin].drv_data;
+	pad = state->desc->pins[pin].drv_data;
 
 	switch (param) {
 	case PIN_CONFIG_BIAS_DISABLE:
@@ -336,16 +352,16 @@ static int lpi_config_set(struct pinctrl_dev *pctldev, unsigned int pin,
 	struct lpi_gpio_pad *pad;
 	unsigned int param, arg;
 	int i, ret = 0;
-	volatile unsigned long val;
-	struct lpi_gpio_state *state = dev_get_drvdata(pctldev->dev);
+	unsigned long val;
+	struct lpi_gpio_state *state = pinctrl_dev_get_drvdata(pctldev);
 
-	pad = pctldev->desc->pins[pin].drv_data;
+	pad = state->desc->pins[pin].drv_data;
 
 	for (i = 0; i < nconfs; i++) {
 		param = pinconf_to_config_param(configs[i]);
 		arg = pinconf_to_config_argument(configs[i]);
 
-		dev_dbg(pctldev->dev, "%s: param: %d arg: %d pin: %d\n",
+		dev_dbg(state->dev, "%s: param: %d arg: %d pin: %d\n",
 			__func__, param, arg, pin);
 
 		switch (param) {
@@ -374,12 +390,12 @@ static int lpi_config_set(struct pinctrl_dev *pctldev, unsigned int pin,
 		case PIN_CONFIG_SLEW_RATE:
 			if (pad->slew_base == NULL ||
 				pad->slew_offset == LPI_SLEW_OFFSET_INVALID) {
-				dev_dbg(pctldev->dev, "%s: invalid slew settings for pin: %d\n",
+				dev_dbg(state->dev, "%s: invalid slew settings for pin: %d\n",
 					__func__, pin);
 				goto set_gpio;
 			}
 			if (arg > LPI_SLEW_RATE_MAX) {
-				dev_err(pctldev->dev, "%s: invalid slew rate %u for pin: %d\n",
+				dev_err(state->dev, "%s: invalid slew rate %u for pin: %d\n",
 					__func__, arg, pin);
 				goto set_gpio;
 			}
@@ -388,11 +404,14 @@ static int lpi_config_set(struct pinctrl_dev *pctldev, unsigned int pin,
 			mutex_lock(&state->slew_access_lock);
 			if (pad->lpi_slew_reg != NULL) {
 				pad->base = pad->lpi_slew_reg;
-				lpi_gpio_write(pad, LPI_SLEW_REG_VAL_CTL, arg);
+				ret = lpi_gpio_write(pad, LPI_SLEW_REG_VAL_CTL, arg);
 				pad->base = pad->slew_base;
 				goto slew_exit;
 			}
-			val = lpi_gpio_read(pad, LPI_SLEW_REG_VAL_CTL);
+			ret = lpi_gpio_read(pad, LPI_SLEW_REG_VAL_CTL);
+			if (ret < 0)
+				goto slew_exit;
+			val = ret;
 			pad->offset = pad->slew_offset;
 			for (i = 0; i < LPI_SLEW_BITS_SIZE; i++) {
 				if (arg & 0x01)
@@ -403,9 +422,11 @@ static int lpi_config_set(struct pinctrl_dev *pctldev, unsigned int pin,
 				arg = arg >> 1;
 			}
 			pad->offset = 0;
-			lpi_gpio_write(pad, LPI_SLEW_REG_VAL_CTL, val);
+			ret = lpi_gpio_write(pad, LPI_SLEW_REG_VAL_CTL, val);
 slew_exit:
 			mutex_unlock(&state->slew_access_lock);
+			if (ret < 0)
+				goto done;
 			break;
 		default:
 			ret = -EINVAL;
@@ -416,7 +437,10 @@ slew_exit:
 set_gpio:
 	pad->base = pad->gpio_base;
 	pad->offset = pad->gpio_offset;
-	val = lpi_gpio_read(pad, LPI_GPIO_REG_VAL_CTL);
+	ret = lpi_gpio_read(pad, LPI_GPIO_REG_VAL_CTL);
+	if (ret < 0)
+		goto done;
+	val = ret;
 	val &= ~(LPI_GPIO_REG_PULL_MASK | LPI_GPIO_REG_OUT_STRENGTH_MASK |
 		 LPI_GPIO_REG_OE_MASK);
 	val |= pad->pullup << LPI_GPIO_REG_PULL_SHIFT;
@@ -425,9 +449,11 @@ set_gpio:
 	if (pad->output_enabled)
 		val |= pad->value << LPI_GPIO_REG_OE_SHIFT;
 
-	lpi_gpio_write(pad, LPI_GPIO_REG_VAL_CTL, val);
-	lpi_gpio_write(pad, LPI_GPIO_REG_DIR_CTL,
-		       pad->output_enabled << LPI_GPIO_REG_DIR_SHIFT);
+	ret = lpi_gpio_write(pad, LPI_GPIO_REG_VAL_CTL, val);
+	if (ret < 0)
+		goto done;
+	ret = lpi_gpio_write(pad, LPI_GPIO_REG_DIR_CTL,
+			     pad->output_enabled << LPI_GPIO_REG_DIR_SHIFT);
 done:
 	return ret;
 }
@@ -465,7 +491,7 @@ static int lpi_gpio_get(struct gpio_chip *chip, unsigned int pin)
 	struct lpi_gpio_pad *pad;
 	int value;
 
-	pad = state->ctrl->desc->pins[pin].drv_data;
+	pad = state->desc->pins[pin].drv_data;
 
 	value = lpi_gpio_read(pad, LPI_GPIO_REG_VAL_CTL);
 	return value;
@@ -614,8 +640,8 @@ static void lpi_gpio_dbg_show_one(struct seq_file *s,
 	};
 
 	pctldev = pctldev ? : state->ctrl;
-	pindesc = pctldev->desc->pins[offset];
-	pad = pctldev->desc->pins[offset].drv_data;
+	pindesc = state->desc->pins[offset];
+	pad = state->desc->pins[offset].drv_data;
 	ctl_reg = lpi_gpio_read(pad, LPI_GPIO_REG_DIR_CTL);
 	is_out = (ctl_reg & LPI_GPIO_REG_DIR_MASK) >> LPI_GPIO_REG_DIR_SHIFT;
 	ctl_reg = lpi_gpio_read(pad, LPI_GPIO_REG_VAL_CTL);
@@ -676,6 +702,8 @@ static int lpi_pinctrl_probe(struct platform_device *pdev)
 					__func__);
 		return -EPROBE_DEFER;
 	}
+	if (lpi_dev)
+		return -EBUSY;
 
 	ret = of_property_read_u32(dev->of_node, "reg", &reg);
 	if (ret < 0) {
@@ -687,7 +715,8 @@ static int lpi_pinctrl_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return ret;
 
-	WARN_ON(npins > ARRAY_SIZE(lpi_gpio_groups));
+	if (npins <= 0 || npins > ARRAY_SIZE(lpi_gpio_groups))
+		return -EINVAL;
 
 	ret = of_property_read_u32_array(dev->of_node, "qcom,lpi-offset-tbl",
 					 lpi_offset, npins);
@@ -760,6 +789,7 @@ static int lpi_pinctrl_probe(struct platform_device *pdev)
 	pctrldesc->name = dev_name(dev);
 	pctrldesc->pins = pindesc;
 	pctrldesc->npins = npins;
+	state->desc = pctrldesc;
 
 	lpi_base = devm_ioremap(dev, reg, LPI_ADDRESS_SIZE);
 	if (lpi_base == NULL) {
@@ -795,14 +825,34 @@ static int lpi_pinctrl_probe(struct platform_device *pdev)
 	state->chip.ngpio = npins;
 	state->chip.label = dev_name(dev);
 	state->chip.of_gpio_n_cells = 2;
-	state->chip.can_sleep = false;
+	/* Real DSP island voting and runtime PM may sleep during GPIO access. */
+	state->chip.can_sleep = true;
 
 	mutex_init(&state->slew_access_lock);
 	mutex_init(&state->core_hw_vote_lock);
+	/* Acquire real clocks before a notifier/pinctrl callback can use them. */
+	lpass_core_hw_vote = devm_clk_get_optional(dev, "lpass_core_hw_vote");
+	if (IS_ERR(lpass_core_hw_vote)) {
+		ret = PTR_ERR(lpass_core_hw_vote);
+		goto err_chip;
+	}
+	lpass_audio_hw_vote = devm_clk_get_optional(dev, "lpass_audio_hw_vote");
+	if (IS_ERR(lpass_audio_hw_vote)) {
+		ret = PTR_ERR(lpass_audio_hw_vote);
+		goto err_chip;
+	}
+	state->lpass_core_hw_vote = lpass_core_hw_vote;
+	state->lpass_audio_hw_vote = lpass_audio_hw_vote;
+	if (!lpass_core_hw_vote && !lpass_audio_hw_vote) {
+		ret = -ENODEV;
+		goto err_chip;
+	}
 
 	state->ctrl = devm_pinctrl_register(dev, pctrldesc, state);
-	if (IS_ERR(state->ctrl))
-		return PTR_ERR(state->ctrl);
+	if (IS_ERR(state->ctrl)) {
+		ret = PTR_ERR(state->ctrl);
+		goto err_chip;
+	}
 
 	ret = gpiochip_add_data(&state->chip, state);
 	if (ret) {
@@ -819,6 +869,10 @@ static int lpi_pinctrl_probe(struct platform_device *pdev)
 	lpi_dev = &pdev->dev;
 	lpi_dev_up = true;
 	initial_boot = true;
+	pm_runtime_set_autosuspend_delay(dev, LPI_AUTO_SUSPEND_DELAY);
+	pm_runtime_use_autosuspend(dev);
+	pm_runtime_set_suspended(dev);
+	pm_runtime_enable(dev);
 
 	ret = snd_event_client_register(dev, &lpi_pinctrl_ssr_ops, NULL);
 	if (!ret) {
@@ -834,42 +888,20 @@ static int lpi_pinctrl_probe(struct platform_device *pdev)
 	if (ret < 0) {
 		pr_err("%s: Audio notifier register failed ret = %d\n",
 			__func__, ret);
-		goto err_range;
+		goto err_snd;
 	}
-
-	/* Register LPASS core hw vote */
-	lpass_core_hw_vote = devm_clk_get(&pdev->dev, "lpass_core_hw_vote");
-	if (IS_ERR(lpass_core_hw_vote)) {
-		ret = PTR_ERR(lpass_core_hw_vote);
-		dev_dbg(&pdev->dev, "%s: clk get %s failed %d\n",
-			__func__, "lpass_core_hw_vote", ret);
-		lpass_core_hw_vote = NULL;
-		ret = 0;
-	}
-	state->lpass_core_hw_vote = lpass_core_hw_vote;
-
-	/* Register LPASS audio hw vote */
-	lpass_audio_hw_vote = devm_clk_get(&pdev->dev, "lpass_audio_hw_vote");
-	if (IS_ERR(lpass_audio_hw_vote)) {
-		ret = PTR_ERR(lpass_audio_hw_vote);
-		dev_dbg(&pdev->dev, "%s: clk get %s failed %d\n",
-			__func__, "lpass_audio_hw_vote", ret);
-		lpass_audio_hw_vote = NULL;
-		ret = 0;
-	}
-	state->lpass_audio_hw_vote = lpass_audio_hw_vote;
-
-	state->core_hw_vote_status = false;
-	pm_runtime_set_autosuspend_delay(&pdev->dev, LPI_AUTO_SUSPEND_DELAY);
-	pm_runtime_use_autosuspend(&pdev->dev);
-	pm_runtime_set_suspended(&pdev->dev);
-	pm_runtime_enable(&pdev->dev);
 
 	return 0;
 
-//err_snd_evt:
-//	audio_notifier_deregister("lpi_tlmm");
+err_snd:
+	snd_event_client_deregister(dev);
 err_range:
+	if (lpi_dev == dev) {
+		pm_runtime_disable(dev);
+		lpi_dev = NULL;
+		lpi_dev_up = false;
+		initial_boot = false;
+	}
 	gpiochip_remove(&state->chip);
 err_chip:
 	mutex_destroy(&state->core_hw_vote_lock);
@@ -882,11 +914,14 @@ static int lpi_pinctrl_remove(struct platform_device *pdev)
 {
 	struct lpi_gpio_state *state = platform_get_drvdata(pdev);
 
+	audio_notifier_deregister("lpi_tlmm");
+	snd_event_client_deregister(&pdev->dev);
+	lpi_pinctrl_runtime_suspend(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
 	pm_runtime_set_suspended(&pdev->dev);
-
-	snd_event_client_deregister(&pdev->dev);
-	audio_notifier_deregister("lpi_tlmm");
+	lpi_dev = NULL;
+	lpi_dev_up = false;
+	initial_boot = false;
 	gpiochip_remove(&state->chip);
 	mutex_destroy(&state->core_hw_vote_lock);
 	mutex_destroy(&state->slew_access_lock);
@@ -934,7 +969,7 @@ int lpi_pinctrl_runtime_resume(struct device *dev)
 exit:
 	mutex_unlock(&state->core_hw_vote_lock);
 	trace_printk("%s: exit\n", __func__);
-	return 0;
+	return ret;
 }
 
 int lpi_pinctrl_runtime_suspend(struct device *dev)

@@ -14,6 +14,8 @@
 #include "msm_venc.h"
 #include "msm_vidc_debug.h"
 #include "msm_vidc_control.h"
+#include "msm_vidc_memory.h"
+#include <linux/slab.h>
 
 struct vb2_queue *msm_vidc_get_vb2q(struct msm_vidc_inst *inst,
 	u32 type, const char *func)
@@ -54,12 +56,44 @@ void* msm_vb2_attach_dmabuf(struct device* dev, struct dma_buf* dbuf,
 void *msm_vb2_get_userptr(struct vb2_buffer *vb, struct device *dev,
 			unsigned long vaddr, unsigned long size)
 {
-	return (void *)0xdeadbeef;
+	/* The public queues advertise DMABUF only, not raw user pointers. */
+	return ERR_PTR(-EOPNOTSUPP);
 }
+
+struct msm_vidc_vb2_import {
+	struct msm_vidc_core *core;
+	struct msm_vidc_map map;
+};
+
 void *msm_vb2_attach_dmabuf(struct vb2_buffer *vb, struct device *dev,
 	struct dma_buf *dbuf, unsigned long size)
 {
-	return (void *)0xdeadbeef;
+	struct msm_vidc_vb2_import *import;
+	struct msm_vidc_inst *inst;
+	struct msm_vidc_core *core;
+	u32 type;
+
+	if (!vb || !vb->vb2_queue || !vb->vb2_queue->drv_priv ||
+	    IS_ERR_OR_NULL(dbuf) || !size || size > dbuf->size)
+		return ERR_PTR(-EINVAL);
+	inst = vb->vb2_queue->drv_priv;
+	core = inst->core;
+	if (!core || !core->platform_ops || !core->platform_ops->buffer_region)
+		return ERR_PTR(-ENODEV);
+	type = v4l2_type_to_driver(vb->type, __func__);
+	if (!type)
+		return ERR_PTR(-EINVAL);
+	import = kzalloc(sizeof(*import), GFP_KERNEL);
+	if (!import)
+		return ERR_PTR(-ENOMEM);
+	import->core = core;
+	import->map.type = type;
+	import->map.region = call_platform_op(core, buffer_region,
+			inst, type, __func__);
+	import->map.dmabuf = dbuf;
+	import->map.skip_delayed_unmap = is_decode_session(inst) && is_output_buffer(type);
+	get_dma_buf(dbuf);
+	return import;
 }
 #endif
 void msm_vb2_put_userptr(void *buf_priv)
@@ -67,15 +101,41 @@ void msm_vb2_put_userptr(void *buf_priv)
 }
 void msm_vb2_detach_dmabuf(void* buf_priv)
 {
+#if (KERNEL_VERSION(5, 15, 0) <= LINUX_VERSION_CODE)
+	struct msm_vidc_vb2_import *import = buf_priv;
+
+	if (IS_ERR_OR_NULL(import))
+		return;
+	if (import->map.refcount)
+		msm_vidc_memory_unmap(import->core, &import->map);
+	dma_buf_put(import->map.dmabuf);
+	kfree(import);
+#endif
 }
 
 int msm_vb2_map_dmabuf(void* buf_priv)
 {
+#if (KERNEL_VERSION(5, 15, 0) <= LINUX_VERSION_CODE)
+	struct msm_vidc_vb2_import *import = buf_priv;
+
+	if (IS_ERR_OR_NULL(import))
+		return -EINVAL;
+	if (import->map.refcount)
+		return -EBUSY;
+	return msm_vidc_memory_map(import->core, &import->map);
+#else
 	return 0;
+#endif
 }
 
 void msm_vb2_unmap_dmabuf(void* buf_priv)
 {
+#if (KERNEL_VERSION(5, 15, 0) <= LINUX_VERSION_CODE)
+	struct msm_vidc_vb2_import *import = buf_priv;
+
+	if (!IS_ERR_OR_NULL(import) && import->map.refcount)
+		msm_vidc_memory_unmap(import->core, &import->map);
+#endif
 }
 
 int msm_vidc_queue_setup(struct vb2_queue *q,

@@ -178,6 +178,8 @@ enum DRIVER_NAME_STATUS {
 
 struct cvp_dsp_fastrpc_driver_entry {
 	struct list_head list;
+	struct kref refs;
+	struct work_struct cleanup_work;
 	uint32_t handle;
 	uint32_t session_cnt;
 	uint32_t driver_name_idx;
@@ -281,4 +283,3 @@ int cvp_dsp_del_sess(uint32_t process_id, struct msm_cvp_inst *inst);
 void cvp_dsp_send_debug_mask(void);
 
 #endif // MSM_CVP_DSP_H
-

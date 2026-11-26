@@ -18,6 +18,7 @@
 #include "cam_cpas_api.h"
 #include "cam_compat.h"
 #include "cam_subdev.h"
+#include <linux/delay.h>
 
 #define SCM_SVC_CAMERASS 0x18
 #define SECURE_SYSCALL_ID 0x6
@@ -985,8 +986,11 @@ static int cam_csiphy_cphy_reconfig_work(struct csiphy_device *csiphy_device, st
 	if ((csiphy_device->device_has_customized == 1) && (drate_settings->this_setting_max_choice != 0)) {
 		if (strcmp(csiphy_device->phy_dts_name, "qcom,csiphy-v2.1.3-m16t") == 0) {
 			p = csiphy_device->device_name;
-			p += strlen(csiphy_device->device_name) - 1;
-			kstrtou8(p, 0, &phy_index);
+			if (!p || !*p || kstrtou8(p + strlen(p) - 1, 0, &phy_index) ||
+			    phy_index >= CAM_PHY_MAX_CTRL_NO) {
+				CAM_ERR(CAM_CSIPHY, "Invalid PHY control index");
+				return 0;
+			}
 			XM_MIPI_KMD_GET_CTRL_FLAG_VAL(phy_index, &phy_flag, &phy_val);
 			CAM_INFO(CAM_ISP, "phy_index[%d], flag=[%d], val=[%d], max_choice[%d]", phy_index, phy_flag, phy_val, drate_settings->this_setting_max_choice);
 			if (phy_flag) {

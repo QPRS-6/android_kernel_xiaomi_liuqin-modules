@@ -10,6 +10,7 @@
 #include "dsi_display.h"
 #include "dsi_display_mi.h"
 #include "sde_connector.h"
+#include "mi_disp_feature.h"
 
 static void dsi_display_mi_set_fod_ui(struct dsi_display *display, bool fod_ui)
 {
@@ -97,12 +98,27 @@ void dsi_display_mi_notify(struct dsi_display *display,
 {
 	struct dsi_display_mi *mi = &display->mi;
 	bool changed;
+	u32 type;
+	int ret;
+
+	if ((unsigned int)state >= DSI_DISPLAY_MI_STATE_MAX)
+		return;
 
 	mutex_lock(&mi->lock);
 	changed = mi->state[state] != value;
 	mi->state[state] = value;
+	if (changed) {
+		switch (state) {
+		case DSI_DISPLAY_MI_POWER: type = MI_DISP_EVENT_POWER; break;
+		case DSI_DISPLAY_MI_FPS: type = MI_DISP_EVENT_FPS; break;
+		case DSI_DISPLAY_MI_DBV: type = MI_DISP_EVENT_BACKLIGHT; break;
+		default: type = MI_DISP_EVENT_MAX; break;
+		}
+		ret = mi_disp_feature_event_notify(display, type, value);
+		if (ret)
+			DSI_ERR("MI display event %u delivery failed: %d\n", type, ret);
+	}
 	mutex_unlock(&mi->lock);
-
 	if (changed)
 		sysfs_notify(&display->pdev->dev.kobj, NULL,
 				dsi_display_mi_state_names[state]);
@@ -234,6 +250,7 @@ void dsi_display_mi_init(struct dsi_display *display)
 	struct dsi_display_mi *mi = &display->mi;
 
 	mutex_init(&mi->lock);
+	dsi_display_clone_init(display);
 
 	mi->state[DSI_DISPLAY_MI_POWER] = SDE_MODE_DPMS_OFF;
 	if (sysfs_create_group(&display->pdev->dev.kobj,
@@ -261,6 +278,8 @@ void dsi_display_mi_init(struct dsi_display *display)
 void dsi_display_mi_deinit(struct dsi_display *display)
 {
 	struct dsi_display_mi *mi = &display->mi;
+
+	dsi_display_clone_deinit(display);
 
 	sysfs_remove_group(&display->pdev->dev.kobj,
 			&dsi_display_mi_state_group);

@@ -343,6 +343,12 @@ void sde_hw_reset_ubwc(struct sde_hw_mdp *mdp, struct sde_mdss_cfg *m)
 		SDE_REG_WRITE(&c, UBWC_STATIC, reg);
 		SDE_REG_WRITE(&c, UBWC_CTRL_2, ver);
 		SDE_REG_WRITE(&c, UBWC_PREDICTION_MODE, mode);
+
+		pr_info_once("SDE_UBWC_HW decoder=%x encoder=%x static_expected=%x static_read=%x ctrl_expected=%x ctrl_read=%x prediction_expected=%x prediction_read=%x\n",
+				ubwc_dec_version, ubwc_enc_version, reg,
+				SDE_REG_READ(&c, UBWC_STATIC), ver,
+				SDE_REG_READ(&c, UBWC_CTRL_2), mode,
+				SDE_REG_READ(&c, UBWC_PREDICTION_MODE));
 	} else if (IS_UBWC_20_SUPPORTED(ubwc_dec_version)) {
 		SDE_REG_WRITE(&c, UBWC_STATIC, m->mdp[0].ubwc_static);
 	} else if (IS_UBWC_30_SUPPORTED(ubwc_dec_version)) {
@@ -636,4 +642,3 @@ void sde_hw_mdp_destroy(struct sde_hw_mdp *mdp)
 		sde_hw_blk_destroy(&mdp->base);
 	kfree(mdp);
 }
-

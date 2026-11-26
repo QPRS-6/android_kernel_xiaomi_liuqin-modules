@@ -76,10 +76,29 @@ EXPORT_SYMBOL(wcd_free_irq);
  */
 void wcd_enable_irq(struct wcd_irq_info *irq_info, int irq)
 {
-	if (!irq_info)
+	struct irq_data *irqd;
+	int virq;
+
+	if (!irq_info) {
 		pr_err("%s: Null IRQ handle\n", __func__);
-	else
-		enable_irq(wcd_map_irq(irq_info, irq));
+		return;
+	}
+
+	virq = wcd_map_irq(irq_info, irq);
+	if (virq < 0)
+		return;
+
+	/*
+	 * request_threaded_irq() already enables the IRQ.  The MBHC start
+	 * path enables the button/headset IRQs again, which produced
+	 * "Unbalanced enable for IRQ" warnings and a raw enable_irq() on an
+	 * already-enabled line.  Respect the core's disabled state instead.
+	 */
+	irqd = irq_get_irq_data(virq);
+	if (irqd && !irqd_irq_disabled(irqd))
+		return;
+
+	enable_irq(virq);
 }
 EXPORT_SYMBOL(wcd_enable_irq);
 
@@ -90,10 +109,23 @@ EXPORT_SYMBOL(wcd_enable_irq);
  */
 void wcd_disable_irq(struct wcd_irq_info *irq_info, int irq)
 {
-	if (!irq_info)
+	struct irq_data *irqd;
+	int virq;
+
+	if (!irq_info) {
 		pr_err("%s: Null IRQ handle\n", __func__);
-	else
-		disable_irq_nosync(wcd_map_irq(irq_info, irq));
+		return;
+	}
+
+	virq = wcd_map_irq(irq_info, irq);
+	if (virq < 0)
+		return;
+
+	irqd = irq_get_irq_data(virq);
+	if (irqd && irqd_irq_disabled(irqd))
+		return;
+
+	disable_irq_nosync(virq);
 }
 EXPORT_SYMBOL(wcd_disable_irq);
 

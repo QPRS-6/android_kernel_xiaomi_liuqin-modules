@@ -729,18 +729,32 @@ fail:
 	return ret;
 }
 
-static void *get_vaddr(struct drm_gem_object *obj, unsigned madv)
+static struct mutex *msm_gem_vmap_mutex(struct drm_gem_object *obj)
 {
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
+
+	return obj->import_attach ? &msm_obj->import_vmap_lock : &msm_obj->lock;
+}
+
+/* Imported maps use reservation -> map lock, separate from the IOVA lock. */
+static void *get_vaddr(struct drm_gem_object *obj, unsigned madv,
+		bool cpu_access)
+{
+	struct msm_gem_object *msm_obj = to_msm_bo(obj);
+	struct mutex *lock = msm_gem_vmap_mutex(obj);
 	int ret = 0;
 
-	mutex_lock(&msm_obj->lock);
+	mutex_lock(lock);
 
 	if (WARN_ON(msm_obj->madv > madv)) {
 		dev_err(obj->dev->dev, "Invalid madv state: %u vs %u\n",
 			msm_obj->madv, madv);
-		mutex_unlock(&msm_obj->lock);
+		mutex_unlock(lock);
 		return ERR_PTR(-EBUSY);
+	}
+	if (msm_obj->vmap_count == UINT_MAX) {
+		mutex_unlock(lock);
+		return ERR_PTR(-EOVERFLOW);
 	}
 
 	/* increment vmap_count *before* vmap() call, so shrinker can
@@ -752,27 +766,28 @@ static void *get_vaddr(struct drm_gem_object *obj, unsigned madv)
 	msm_obj->vmap_count++;
 
 	if (!msm_obj->vaddr) {
-		struct page **pages = get_pages(obj);
-		if (IS_ERR(pages)) {
-			ret = PTR_ERR(pages);
-			goto fail;
-		}
-
 		if (obj->import_attach) {
-			if (obj->dev && obj->dev->dev && !dev_is_dma_coherent(obj->dev->dev)) {
-				ret = dma_buf_begin_cpu_access(
-					obj->import_attach->dmabuf, DMA_BIDIRECTIONAL);
-				if (ret)
-					goto fail;
+			dma_resv_assert_held(obj->resv);
+			ret = dma_buf_vmap(obj->import_attach->dmabuf,
+					&msm_obj->import_map);
+			if (ret)
+				goto fail;
+			/* These callers dereference normal memory, not I/O memory. */
+			if (msm_obj->import_map.is_iomem) {
+				dma_buf_vunmap(obj->import_attach->dmabuf,
+						&msm_obj->import_map);
+				iosys_map_clear(&msm_obj->import_map);
+				ret = -EOPNOTSUPP;
+				goto fail;
 			}
-
-			struct iosys_map map;
-
-			if (dma_buf_vmap(obj->import_attach->dmabuf, &map))
-				ret = -ENOMEM;
-			else
-				msm_obj->vaddr = map.vaddr;
+			msm_obj->vaddr = msm_obj->import_map.vaddr;
 		} else {
+			struct page **pages = get_pages(obj);
+
+			if (IS_ERR(pages)) {
+				ret = PTR_ERR(pages);
+				goto fail;
+			}
 			msm_obj->vaddr = vmap(pages, obj->size >> PAGE_SHIFT,
 				VM_MAP, PAGE_KERNEL);
 		}
@@ -782,19 +797,55 @@ static void *get_vaddr(struct drm_gem_object *obj, unsigned madv)
 			goto fail;
 		}
 	}
+	if (cpu_access)
+		msm_obj->cpu_access_count++;
 
-	mutex_unlock(&msm_obj->lock);
+	mutex_unlock(lock);
 	return msm_obj->vaddr;
 
 fail:
 	msm_obj->vmap_count--;
-	mutex_unlock(&msm_obj->lock);
+	mutex_unlock(lock);
 	return ERR_PTR(ret);
+}
+
+static bool msm_gem_import_cpu_sync(struct drm_gem_object *obj)
+{
+	return obj->import_attach && obj->dev && obj->dev->dev &&
+		!dev_is_dma_coherent(obj->dev->dev);
+}
+
+static void *msm_gem_get_vaddr_unlocked(struct drm_gem_object *obj,
+		unsigned madv)
+{
+	bool cpu_access = msm_gem_import_cpu_sync(obj);
+	void *vaddr;
+	int ret;
+
+	/* CPU-access callbacks may acquire the reservation lock themselves. */
+	if (cpu_access) {
+		ret = dma_buf_begin_cpu_access(obj->import_attach->dmabuf,
+				DMA_BIDIRECTIONAL);
+		if (ret)
+			return ERR_PTR(ret);
+	}
+	if (obj->import_attach)
+		dma_resv_lock(obj->resv, NULL);
+	vaddr = get_vaddr(obj, madv, cpu_access);
+	if (obj->import_attach)
+		dma_resv_unlock(obj->resv);
+	if (IS_ERR(vaddr) && cpu_access) {
+		ret = dma_buf_end_cpu_access(obj->import_attach->dmabuf,
+				DMA_BIDIRECTIONAL);
+		if (ret)
+			dev_err(obj->dev->dev, "CPU access unwind failed: %d\n", ret);
+	}
+	return vaddr;
 }
 
 void *msm_gem_get_vaddr(struct drm_gem_object *obj)
 {
-	return get_vaddr(obj, MSM_MADV_WILLNEED);
+	return msm_gem_get_vaddr_unlocked(obj, MSM_MADV_WILLNEED);
 }
 
 /*
@@ -805,17 +856,39 @@ void *msm_gem_get_vaddr(struct drm_gem_object *obj)
  */
 void *msm_gem_get_vaddr_active(struct drm_gem_object *obj)
 {
-	return get_vaddr(obj, __MSM_MADV_PURGED);
+	return msm_gem_get_vaddr_unlocked(obj, __MSM_MADV_PURGED);
+}
+
+static void put_vaddr(struct drm_gem_object *obj, bool cpu_access)
+{
+	struct msm_gem_object *msm_obj = to_msm_bo(obj);
+	struct mutex *lock = msm_gem_vmap_mutex(obj);
+
+	mutex_lock(lock);
+	if (WARN_ON(!msm_obj->vmap_count ||
+			(cpu_access && !msm_obj->cpu_access_count))) {
+		mutex_unlock(lock);
+		return;
+	}
+	if (cpu_access) {
+		int ret;
+
+		msm_obj->cpu_access_count--;
+		mutex_unlock(lock);
+		/* Keep the vmap reference until the real CPU flush completes. */
+		ret = dma_buf_end_cpu_access(obj->import_attach->dmabuf,
+				DMA_BIDIRECTIONAL);
+		if (ret)
+			dev_err(obj->dev->dev, "CPU access end failed: %d\n", ret);
+		mutex_lock(lock);
+	}
+	msm_obj->vmap_count--;
+	mutex_unlock(lock);
 }
 
 void msm_gem_put_vaddr(struct drm_gem_object *obj)
 {
-	struct msm_gem_object *msm_obj = to_msm_bo(obj);
-
-	mutex_lock(&msm_obj->lock);
-	WARN_ON(msm_obj->vmap_count < 1);
-	msm_obj->vmap_count--;
-	mutex_unlock(&msm_obj->lock);
+	put_vaddr(obj, msm_gem_import_cpu_sync(obj));
 }
 
 /* Update madvise status, returns true if not purged, else
@@ -880,19 +953,31 @@ void msm_gem_purge(struct drm_gem_object *obj, enum msm_gem_lock subclass)
 	mutex_unlock(&msm_obj->lock);
 }
 
+static void msm_gem_unmap_import_locked(struct drm_gem_object *obj)
+{
+	struct msm_gem_object *msm_obj = to_msm_bo(obj);
+
+	dma_resv_assert_held(obj->resv);
+	lockdep_assert_held(&msm_obj->import_vmap_lock);
+	if (iosys_map_is_set(&msm_obj->import_map)) {
+		dma_buf_vunmap(obj->import_attach->dmabuf,
+				&msm_obj->import_map);
+		iosys_map_clear(&msm_obj->import_map);
+	}
+	msm_obj->vaddr = NULL;
+}
+
 static void msm_gem_vunmap_locked(struct drm_gem_object *obj)
 {
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
 
-	WARN_ON(!mutex_is_locked(&msm_obj->lock));
+	WARN_ON(!mutex_is_locked(msm_gem_vmap_mutex(obj)));
 
 	if (!msm_obj->vaddr || WARN_ON(!is_vunmapable(msm_obj)))
 		return;
 
 	if (obj->import_attach) {
-		dma_buf_vunmap(obj->import_attach->dmabuf, msm_obj->vaddr);
-		if (obj->dev && obj->dev->dev && !dev_is_dma_coherent(obj->dev->dev))
-			dma_buf_end_cpu_access(obj->import_attach->dmabuf, DMA_BIDIRECTIONAL);
+		msm_gem_unmap_import_locked(obj);
 	} else {
 		vunmap(msm_obj->vaddr);
 	}
@@ -902,11 +987,15 @@ static void msm_gem_vunmap_locked(struct drm_gem_object *obj)
 
 void msm_gem_vunmap(struct drm_gem_object *obj, enum msm_gem_lock subclass)
 {
-	struct msm_gem_object *msm_obj = to_msm_bo(obj);
+	struct mutex *lock = msm_gem_vmap_mutex(obj);
 
-	mutex_lock_nested(&msm_obj->lock, subclass);
+	if (obj->import_attach)
+		dma_resv_lock(obj->resv, NULL);
+	mutex_lock_nested(lock, subclass);
 	msm_gem_vunmap_locked(obj);
-	mutex_unlock(&msm_obj->lock);
+	mutex_unlock(lock);
+	if (obj->import_attach)
+		dma_resv_unlock(obj->resv);
 }
 
 int msm_gem_cpu_prep(struct drm_gem_object *obj, uint32_t op, ktime_t *timeout)
@@ -937,22 +1026,13 @@ int msm_gem_cpu_fini(struct drm_gem_object *obj)
 }
 
 #ifdef CONFIG_DEBUG_FS
-static void describe_fence(struct dma_fence *fence, const char *type,
-		struct seq_file *m)
-{
-	if (!dma_fence_is_signaled(fence))
-		seq_printf(m, "\t%9s: %s %s seq %llu\n", type,
-				fence->ops->get_driver_name(fence),
-				fence->ops->get_timeline_name(fence),
-				fence->seqno);
-}
-
+/* The 6.6 dma_resv_describe() below reports fences through the core API;
+ * the former private-list fence dumper is no longer used.
+ */
 void msm_gem_describe(struct drm_gem_object *obj, struct seq_file *m)
 {
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
 	struct dma_resv *robj = msm_obj->resv;
-	struct dma_resv_list *fobj;
-	struct dma_fence *fence;
 	struct msm_gem_vma *vma;
 	uint64_t off = drm_vma_node_start(&obj->vma_node);
 	const char *madv;
@@ -1028,8 +1108,11 @@ static const struct vm_operations_struct msm_gem_vm_ops = {
 static int msm_gem_object_vmap(struct drm_gem_object *obj,
 		struct iosys_map *map)
 {
-	void *vaddr = msm_gem_prime_vmap(obj);
+	/* drm_gem_vmap() already holds obj->resv; do not lock it recursively. */
+	void *vaddr = get_vaddr(obj, MSM_MADV_WILLNEED, false);
 
+	if (IS_ERR(vaddr))
+		return PTR_ERR(vaddr);
 	if (!vaddr)
 		return -ENOMEM;
 	iosys_map_set_vaddr(map, vaddr);
@@ -1039,7 +1122,7 @@ static int msm_gem_object_vmap(struct drm_gem_object *obj,
 static void msm_gem_object_vunmap(struct drm_gem_object *obj,
 		struct iosys_map *map)
 {
-	msm_gem_prime_vunmap(obj, map->vaddr);
+	put_vaddr(obj, false);
 }
 
 static const struct drm_gem_object_funcs msm_gem_object_funcs = {
@@ -1058,6 +1141,7 @@ void msm_gem_free_object(struct drm_gem_object *obj)
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
 	struct drm_device *dev = obj->dev;
 	struct msm_drm_private *priv = dev->dev_private;
+	unsigned int cpu_access_count = 0;
 
 	/* object should not be on active list: */
 	WARN_ON(is_active(msm_obj));
@@ -1077,8 +1161,26 @@ void msm_gem_free_object(struct drm_gem_object *obj)
 	}
 
 	if (obj->import_attach) {
-		if (msm_obj->vaddr)
-			dma_buf_vunmap(obj->import_attach->dmabuf, msm_obj->vaddr);
+		mutex_unlock(&msm_obj->lock);
+		mutex_lock(&msm_obj->import_vmap_lock);
+		WARN_ON(msm_obj->vmap_count);
+		cpu_access_count = msm_obj->cpu_access_count;
+		msm_obj->cpu_access_count = 0;
+		mutex_unlock(&msm_obj->import_vmap_lock);
+		/* Finish any outstanding CPU access before destroying its map. */
+		while (cpu_access_count) {
+			int ret = dma_buf_end_cpu_access(obj->import_attach->dmabuf,
+					DMA_BIDIRECTIONAL);
+
+			cpu_access_count--;
+			if (ret)
+				dev_err(dev->dev, "CPU access release failed: %d\n", ret);
+		}
+		dma_resv_lock(obj->resv, NULL);
+		mutex_lock(&msm_obj->import_vmap_lock);
+		msm_gem_unmap_import_locked(obj);
+		mutex_unlock(&msm_obj->import_vmap_lock);
+		dma_resv_unlock(obj->resv);
 
 		/* Don't drop the pages for imported dmabuf, as they are not
 		 * ours, just free the array we allocated:
@@ -1090,6 +1192,7 @@ void msm_gem_free_object(struct drm_gem_object *obj)
 	} else {
 		msm_gem_vunmap_locked(obj);
 		put_pages(obj);
+		mutex_unlock(&msm_obj->lock);
 	}
 
 	if (msm_obj->resv == &msm_obj->_resv)
@@ -1097,7 +1200,6 @@ void msm_gem_free_object(struct drm_gem_object *obj)
 
 	drm_gem_object_release(obj);
 
-	mutex_unlock(&msm_obj->lock);
 	kfree(msm_obj);
 }
 
@@ -1150,6 +1252,7 @@ static int msm_gem_new_impl(struct drm_device *dev,
 		return -ENOMEM;
 
 	mutex_init(&msm_obj->lock);
+	mutex_init(&msm_obj->import_vmap_lock);
 
 	msm_obj->flags = flags;
 	msm_obj->madv = MSM_MADV_WILLNEED;
@@ -1238,6 +1341,7 @@ static struct drm_gem_object *_msm_gem_new(struct drm_device *dev,
 		ret = drm_gem_object_init(dev, obj, size);
 		if (ret)
 			goto fail;
+		obj->funcs = &msm_gem_object_funcs;
 	}
 
 	return obj;

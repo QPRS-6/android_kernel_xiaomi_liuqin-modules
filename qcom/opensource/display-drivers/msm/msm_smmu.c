@@ -235,6 +235,30 @@ struct device *msm_smmu_get_dev(struct msm_mmu *mmu)
 	return smmu->client_dev;
 }
 
+int msm_smmu_enable_s1_translation(struct msm_mmu *mmu)
+{
+	struct msm_smmu_client *client;
+	int ret;
+
+	if (!mmu)
+		return -EINVAL;
+
+	client = msm_smmu_to_client(to_msm_smmu(mmu));
+	if (!client || !client->domain)
+		return -ENODEV;
+
+	/* Replaces DOMAIN_ATTR_EARLY_MAP=0 without changing the MMU ops ABI. */
+	ret = qcom_iommu_enable_s1_translation(client->domain);
+	if (ret)
+		dev_err(client->dev,
+			"SDE_SMMU_HANDOFF enable_s1 API returned %d\n", ret);
+	else
+		dev_info(client->dev,
+			"SDE_SMMU_HANDOFF enable_s1 API returned 0\n");
+
+	return ret;
+}
+
 static int msm_smmu_map_dma_buf(struct msm_mmu *mmu, struct sg_table *sgt,
 		int dir, u32 flags)
 {

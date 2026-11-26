@@ -7,18 +7,20 @@
 #include <linux/rpmsg.h>
 #include <linux/of_platform.h>
 #include <linux/of_fdt.h>
-#include <soc/qcom/secure_buffer.h>
+#include <linux/firmware/qcom/qcom_scm.h>
 #include "msm_cvp_core.h"
 #include "msm_cvp.h"
 #include "cvp_hfi.h"
 #include "cvp_dump.h"
 
 struct cvp_dsp_apps gfa_cv;
-static int hlosVM[HLOS_VM_NUM] = {VMID_HLOS};
-static int dspVM[DSP_VM_NUM] = {VMID_HLOS, VMID_CDSP_Q6};
-static int dspVMperm[DSP_VM_NUM] = { PERM_READ | PERM_WRITE | PERM_EXEC,
-				PERM_READ | PERM_WRITE | PERM_EXEC };
-static int hlosVMperm[HLOS_VM_NUM] = { PERM_READ | PERM_WRITE | PERM_EXEC };
+static const struct qcom_scm_vmperm cvp_dsp_vmperm[DSP_VM_NUM] = {
+	{ QCOM_SCM_VMID_HLOS, QCOM_SCM_PERM_RWX },
+	{ QCOM_SCM_VMID_CDSP, QCOM_SCM_PERM_RWX },
+};
+static const struct qcom_scm_vmperm cvp_hlos_vmperm[HLOS_VM_NUM] = {
+	{ QCOM_SCM_VMID_HLOS, QCOM_SCM_PERM_RWX },
+};
 
 static int cvp_reinit_dsp(void);
 
@@ -102,7 +104,7 @@ exit:
 	return rc;
 }
 
-static int cvp_dsp_send_cmd_hfi_queue(phys_addr_t *phys_addr,
+static int cvp_dsp_send_cmd_hfi_queue(phys_addr_t phys_addr,
 				uint32_t size_in_bytes,
 				struct cvp_dsp_rsp_msg *rsp)
 {
@@ -110,20 +112,18 @@ static int cvp_dsp_send_cmd_hfi_queue(phys_addr_t *phys_addr,
 	struct cvp_dsp_cmd_msg cmd;
 
 	cmd.type = CPU2DSP_SEND_HFI_QUEUE;
-	cmd.msg_ptr = (uint64_t)phys_addr;
+	cmd.msg_ptr = phys_addr;
 	cmd.msg_ptr_len = size_in_bytes;
 	cmd.ddr_type = cvp_of_fdt_get_ddrtype();
 	if (cmd.ddr_type < 0) {
-		dprintk(CVP_WARN,
-			"%s: Incorrect DDR type value %d, use default %d\n",
-			__func__, cmd.ddr_type, DDR_TYPE_LPDDR5);
-		/*return -EINVAL;*/
-		cmd.ddr_type =  DDR_TYPE_LPDDR5;
+		dprintk(CVP_ERR, "%s: Failed to get DDR type: %d\n",
+			__func__, cmd.ddr_type);
+		return cmd.ddr_type;
 	}
 
 	dprintk(CVP_DSP,
-		"%s: address of buffer, PA=0x%pK  size_buff=%d ddr_type=%d\n",
-		__func__, phys_addr, size_in_bytes, cmd.ddr_type);
+		"%s: address of buffer, PA=%pa size_buff=%u ddr_type=%d\n",
+		__func__, &phys_addr, size_in_bytes, cmd.ddr_type);
 
 	rc = cvp_dsp_send_cmd_sync(&cmd, sizeof(struct cvp_dsp_cmd_msg), rsp);
 	if (rc) {
@@ -140,10 +140,11 @@ static int cvp_hyp_assign_to_dsp(uint64_t addr, uint32_t size)
 {
 	int rc = 0;
 	struct cvp_dsp_apps *me = &gfa_cv;
+	u64 source_vm = BIT_ULL(QCOM_SCM_VMID_HLOS);
 
 	if (!me->hyp_assigned) {
-		rc = hyp_assign_phys(addr, size, hlosVM, HLOS_VM_NUM, dspVM,
-			dspVMperm, DSP_VM_NUM);
+		rc = qcom_scm_assign_mem(addr, size, &source_vm, cvp_dsp_vmperm,
+			ARRAY_SIZE(cvp_dsp_vmperm));
 		if (rc) {
 			dprintk(CVP_ERR, "%s failed. rc=%d\n", __func__, rc);
 			return rc;
@@ -160,10 +161,12 @@ static int cvp_hyp_assign_from_dsp(void)
 {
 	int rc = 0;
 	struct cvp_dsp_apps *me = &gfa_cv;
+	u64 source_vm = BIT_ULL(QCOM_SCM_VMID_HLOS) |
+		BIT_ULL(QCOM_SCM_VMID_CDSP);
 
 	if (me->hyp_assigned) {
-		rc = hyp_assign_phys(me->addr, me->size, dspVM, DSP_VM_NUM,
-				hlosVM, hlosVMperm, HLOS_VM_NUM);
+		rc = qcom_scm_assign_mem(me->addr, me->size, &source_vm,
+			cvp_hlos_vmperm, ARRAY_SIZE(cvp_hlos_vmperm));
 		if (rc) {
 			dprintk(CVP_ERR, "%s failed. rc=%d\n", __func__, rc);
 			return rc;
@@ -209,6 +212,26 @@ static int eva_fastrpc_dev_unmap_dma(
 		struct fastrpc_device *frpc_device,
 		struct cvp_internal_buf *buf);
 
+static int cvp_release_dsp_internal_buf(struct msm_cvp_inst *inst,
+		struct fastrpc_device *frpc_device, struct cvp_internal_buf *buf)
+{
+	int rc;
+
+	if (!buf->smem)
+		return 0;
+
+	rc = eva_fastrpc_dev_unmap_dma(frpc_device, buf);
+	if (rc)
+		return rc;
+
+	rc = cvp_release_dsp_buffers(inst, buf);
+	if (rc)
+		return rc;
+
+	/* A live allocation must stay attached to its owner for retry. */
+	return buf->smem ? -EBUSY : 0;
+}
+
 static int delete_dsp_session(struct msm_cvp_inst *inst,
 		struct cvp_dsp_fastrpc_driver_entry *frpc_node)
 {
@@ -217,7 +240,8 @@ static int delete_dsp_session(struct msm_cvp_inst *inst,
 	struct cvp_internal_buf *buf = NULL;
 	struct task_struct *task = NULL;
 	struct cvp_hfi_device *hdev;
-	int rc;
+	struct msm_cvp_core *core;
+	int rc, cleanup_rc = 0;
 
 	if (!inst)
 		return -EINVAL;
@@ -228,60 +252,50 @@ static int delete_dsp_session(struct msm_cvp_inst *inst,
 	ptr_dsp_buf = &buf_list->list;
 	list_for_each_safe(ptr_dsp_buf, next_dsp_buf, &buf_list->list) {
 		buf = list_entry(ptr_dsp_buf, struct cvp_internal_buf, list);
-		if (buf) {
-			dprintk(CVP_DSP, "fd in list 0x%x\n", buf->fd);
+		if (buf->ownership != DSP)
+			continue;
 
-			if (!buf->smem) {
-				dprintk(CVP_DSP, "Empyt smem\n");
-				continue;
-			}
-
-			dprintk(CVP_DSP, "%s find device addr 0x%x\n",
-				__func__, buf->smem->device_addr);
-
-			rc = eva_fastrpc_dev_unmap_dma(
-					frpc_node->cvp_fastrpc_device,
-					buf);
-			if (rc)
-				dprintk(CVP_WARN,
-					"%s Failed to unmap buffer 0x%x\n",
-					__func__, rc);
-
-			rc = cvp_release_dsp_buffers(inst, buf);
-			if (rc)
-				dprintk(CVP_ERR,
-					"%s Failed to free buffer 0x%x\n",
-					__func__, rc);
-
-			list_del(&buf->list);
-
-			kmem_cache_free(cvp_driver->buf_cache, buf);
+		rc = cvp_release_dsp_internal_buf(inst,
+			frpc_node->cvp_fastrpc_device, buf);
+		if (rc) {
+			dprintk(CVP_ERR, "%s: retaining DSP buffer, rc %d\n",
+				__func__, rc);
+			if (!cleanup_rc)
+				cleanup_rc = rc;
+			continue;
 		}
+		list_del(&buf->list);
+		kmem_cache_free(cvp_driver->buf_cache, buf);
 	}
 
 	mutex_unlock(&buf_list->lock);
+	if (cleanup_rc)
+		return cleanup_rc;
 
 	rc = msm_cvp_session_delete(inst);
-	if (rc)
+	if (rc) {
 		dprintk(CVP_ERR, "Warning: send Delete Session failed\n");
+		return rc;
+	}
 
 	task = inst->task;
+	core = inst->core;
+	hdev = core->device;
+	rc = msm_cvp_close(inst);
+	if (rc) {
+		dprintk(CVP_ERR, "Warning: Failed to close cvp instance\n");
+		return rc;
+	}
 
-	spin_lock(&inst->core->resources.pm_qos.lock);
-	if (inst->core->resources.pm_qos.off_vote_cnt > 0)
-		inst->core->resources.pm_qos.off_vote_cnt--;
+	spin_lock(&core->resources.pm_qos.lock);
+	if (core->resources.pm_qos.off_vote_cnt > 0)
+		core->resources.pm_qos.off_vote_cnt--;
 	else
 		dprintk(CVP_WARN, "%s Unexpected pm_qos off vote %d\n",
 			__func__,
-			inst->core->resources.pm_qos.off_vote_cnt);
-	spin_unlock(&inst->core->resources.pm_qos.lock);
-
-	hdev = inst->core->device;
+			core->resources.pm_qos.off_vote_cnt);
+	spin_unlock(&core->resources.pm_qos.lock);
 	call_hfi_op(hdev, pm_qos_update, hdev->hfi_device_data);
-
-	rc = msm_cvp_close(inst);
-	if (rc)
-		dprintk(CVP_ERR, "Warning: Failed to close cvp instance\n");
 
 	if (task)
 		put_task_struct(task);
@@ -319,14 +333,14 @@ static void eva_fastrpc_driver_release_name(
 		DRIVER_NAME_AVAILABLE;
 }
 
+static void eva_fastrpc_driver_unregister(uint32_t handle, bool force_exit);
+
 static void cvp_dsp_rpmsg_remove(struct rpmsg_device *rpdev)
 {
 	struct cvp_dsp_apps *me = &gfa_cv;
-
-	struct cvp_dsp_fastrpc_driver_entry *frpc_node = NULL;
-	struct list_head *ptr = NULL, *next = NULL;
-	struct list_head *s = NULL, *next_s = NULL;
-	struct msm_cvp_inst *inst = NULL;
+	struct cvp_dsp_fastrpc_driver_entry *frpc_node;
+	u32 handles[MAX_FASTRPC_DRIVER_NUM];
+	u32 count = 0, i;
 
 	dprintk(CVP_WARN, "%s: CDSP SSR triggered\n", __func__);
 
@@ -337,40 +351,18 @@ static void cvp_dsp_rpmsg_remove(struct rpmsg_device *rpdev)
 	me->state = DSP_UNINIT;
 	mutex_unlock(&me->tx_lock);
 
-	ptr = &me->fastrpc_driver_list.list;
+	mutex_lock(&me->rx_lock);
 	mutex_lock(&me->fastrpc_driver_list.lock);
-	list_for_each_safe(ptr, next, &me->fastrpc_driver_list.list) {
-		frpc_node = list_entry(ptr,
-				struct cvp_dsp_fastrpc_driver_entry, list);
-
-		if (frpc_node) {
-			s = &frpc_node->dsp_sessions.list;
-			list_for_each_safe(s, next_s,
-					&frpc_node->dsp_sessions.list) {
-				inst = list_entry(s, struct msm_cvp_inst,
-						dsp_list);
-				delete_dsp_session(inst, frpc_node);
-			}
-
-			dprintk(CVP_DSP, "%s DEINIT_MSM_CVP_LIST 0x%x\n",
-					__func__, frpc_node->dsp_sessions);
-			DEINIT_MSM_CVP_LIST(&frpc_node->dsp_sessions);
-			dprintk(CVP_DSP, "%s list_del fastrpc node 0x%x\n",
-					__func__, frpc_node);
-			list_del(&frpc_node->list);
-			__fastrpc_driver_unregister(
-				&frpc_node->cvp_fastrpc_driver);
-			dprintk(CVP_DSP,
-				"%s Unregistered fastrpc handle 0x%x\n",
-				__func__, frpc_node->handle);
-			mutex_lock(&me->driver_name_lock);
-			eva_fastrpc_driver_release_name(frpc_node);
-			mutex_unlock(&me->driver_name_lock);
-			kfree(frpc_node);
-			frpc_node = NULL;
-		}
+	list_for_each_entry(frpc_node, &me->fastrpc_driver_list.list, list) {
+		if (WARN_ON(count == ARRAY_SIZE(handles)))
+			break;
+		handles[count++] = frpc_node->handle;
 	}
 	mutex_unlock(&me->fastrpc_driver_list.lock);
+	/* Session close looks up its FastRPC owner, so do not hold that lock. */
+	for (i = 0; i < count; i++)
+		eva_fastrpc_driver_unregister(handles[i], true);
+	mutex_unlock(&me->rx_lock);
 	dprintk(CVP_WARN, "%s: CDSP SSR handled\n", __func__);
 }
 
@@ -398,7 +390,7 @@ static int cvp_dsp_rpmsg_callback(struct rpmsg_device *rpdev,
 			len == sizeof(struct cvp_dsp2cpu_cmd_msg)) {
 		if (me->pending_dsp2cpu_cmd.type != CVP_INVALID_RPMSG_TYPE) {
 			dprintk(CVP_ERR,
-				"%s: DSP2CPU cmd:%d pending %d %d expect %d\n",
+				"%s: DSP2CPU cmd:%d pending %d %d expect %zu\n",
 					__func__, rsp->type,
 				me->pending_dsp2cpu_cmd.type, len,
 				sizeof(struct cvp_dsp2cpu_cmd_msg));
@@ -794,7 +786,7 @@ static int __reinit_dsp(void)
 		goto exit;
 	}
 
-	rc = cvp_dsp_send_cmd_hfi_queue((phys_addr_t *)addr, size, &rsp);
+	rc = cvp_dsp_send_cmd_hfi_queue(addr, size, &rsp);
 	if (rc) {
 		dprintk(CVP_WARN, "%s: Send HFI Queue failed rc = %d\n",
 			__func__, rc);
@@ -851,7 +843,27 @@ static struct cvp_dsp_fastrpc_driver_entry *cvp_find_fastrpc_node_with_handle(
 	return frpc_node;
 }
 
-static void eva_fastrpc_driver_unregister(uint32_t handle, bool force_exit);
+static void cvp_fastrpc_node_release(struct kref *ref)
+{
+	struct cvp_dsp_fastrpc_driver_entry *node = container_of(ref,
+		struct cvp_dsp_fastrpc_driver_entry, refs);
+
+	DEINIT_MSM_CVP_LIST(&node->dsp_sessions);
+	kfree(node);
+	module_put(THIS_MODULE);
+}
+
+static void cvp_fastrpc_cleanup_work(struct work_struct *work)
+{
+	struct cvp_dsp_fastrpc_driver_entry *node = container_of(work,
+		struct cvp_dsp_fastrpc_driver_entry, cleanup_work);
+
+	mutex_lock(&gfa_cv.rx_lock);
+	if (cvp_find_fastrpc_node_with_handle(node->handle) == node)
+		eva_fastrpc_driver_unregister(node->handle, true);
+	mutex_unlock(&gfa_cv.rx_lock);
+	kref_put(&node->refs, cvp_fastrpc_node_release);
+}
 
 static int cvp_fastrpc_probe(struct fastrpc_device *rpc_dev)
 {
@@ -873,14 +885,22 @@ static int cvp_fastrpc_probe(struct fastrpc_device *rpc_dev)
 static int cvp_fastrpc_callback(struct fastrpc_device *rpc_dev,
 			enum fastrpc_driver_status fastrpc_proc_num)
 {
+	struct cvp_dsp_fastrpc_driver_entry *node;
+
 	dprintk(CVP_DSP, "%s handle 0x%x, proc %d\n", __func__,
 			rpc_dev->handle, fastrpc_proc_num);
 
-	/* fastrpc drive down when process gone
-	 * any handling can happen here, such as
-	 * eva_fastrpc_driver_unregister(rpc_dev->handle, true);
-	 */
-	eva_fastrpc_driver_unregister(rpc_dev->handle, true);
+	/* The bus invokes this under device removal locks. Unregister later. */
+	mutex_lock(&gfa_cv.fastrpc_driver_list.lock);
+	list_for_each_entry(node, &gfa_cv.fastrpc_driver_list.list, list) {
+		if (node->handle != rpc_dev->handle)
+			continue;
+		kref_get(&node->refs);
+		if (!schedule_work(&node->cleanup_work))
+			kref_put(&node->refs, cvp_fastrpc_node_release);
+		break;
+	}
+	mutex_unlock(&gfa_cv.fastrpc_driver_list.lock);
 
 	return 0;
 }
@@ -906,9 +926,9 @@ static int eva_fastrpc_dev_map_dma(struct fastrpc_device *frpc_device,
 		frpc_map_buf.attrs = 0;
 
 		dprintk(CVP_DSP,
-			"%s frpc_map_buf size %d, dma_buf %pK, map %pK, 0x%x\n",
+			"%s frpc_map_buf size %zu, dma_buf %pK, map %pK\n",
 			__func__, frpc_map_buf.size, frpc_map_buf.buf,
-			&frpc_map_buf, (unsigned long)&frpc_map_buf);
+			&frpc_map_buf);
 		rc = __fastrpc_driver_invoke(frpc_device, FASTRPC_DEV_MAP_DMA,
 			(unsigned long)(&frpc_map_buf));
 		if (rc) {
@@ -942,6 +962,7 @@ static int eva_fastrpc_dev_unmap_dma(struct fastrpc_device *frpc_device,
 				__func__, rc);
 			return rc;
 		}
+		buf->fd = 0;
 	} else {
 		dprintk(CVP_DSP, "%s buffer not mapped to dsp\n", __func__);
 	}
@@ -1041,7 +1062,10 @@ static int eva_fastrpc_driver_register(uint32_t handle)
 			return -EINVAL;
 		}
 
-		memset(frpc_node, 0, sizeof(*frpc_node));
+		kref_init(&frpc_node->refs);
+		INIT_WORK(&frpc_node->cleanup_work, cvp_fastrpc_cleanup_work);
+		INIT_MSM_CVP_LIST(&frpc_node->dsp_sessions);
+		__module_get(THIS_MODULE);
 
 		/* Setup fastrpc_node */
 		frpc_node->handle = handle;
@@ -1060,10 +1084,9 @@ static int eva_fastrpc_driver_register(uint32_t handle)
 		init_completion(&frpc_node->fastrpc_probe_completion);
 
 		mutex_lock(&me->fastrpc_driver_list.lock);
-		dprintk(CVP_DSP, "Add frpc node 0x%x to list\n", frpc_node);
+		dprintk(CVP_DSP, "Add frpc node %pK to list\n", frpc_node);
 		list_add_tail(&frpc_node->list, &me->fastrpc_driver_list.list);
 		mutex_unlock(&me->fastrpc_driver_list.lock);
-		INIT_MSM_CVP_LIST(&frpc_node->dsp_sessions);
 
 		/* register fastrpc device to this session */
 		rc = __fastrpc_driver_register(&frpc_node->cvp_fastrpc_driver);
@@ -1103,7 +1126,7 @@ fail_fastrpc_driver_register:
 	eva_fastrpc_driver_release_name(frpc_node);
 	mutex_unlock(&me->driver_name_lock);
 fail_fastrpc_driver_get_name:
-	kfree(frpc_node);
+	kref_put(&frpc_node->refs, cvp_fastrpc_node_release);
 	return -EINVAL;
 }
 
@@ -1111,13 +1134,14 @@ static void eva_fastrpc_driver_unregister(uint32_t handle, bool force_exit)
 {
 	struct cvp_dsp_apps *me = &gfa_cv;
 	struct cvp_dsp_fastrpc_driver_entry *frpc_node = NULL;
-	struct cvp_dsp2cpu_cmd_msg *dsp2cpu_cmd = &me->pending_dsp2cpu_cmd;
+	struct msm_cvp_inst *inst;
+	bool empty;
+	int rc;
 
 	dprintk(CVP_DSP, "%s Unregister fastrpc driver handle 0x%x, force %d\n",
 		__func__, handle, (uint32_t)force_exit);
 
-	/* Foundd fastrpc node */
-	frpc_node = cvp_find_fastrpc_node_with_handle(dsp2cpu_cmd->pid);
+	frpc_node = cvp_find_fastrpc_node_with_handle(handle);
 
 	if (frpc_node == NULL) {
 		dprintk(CVP_DSP, "%s fastrpc handle 0x%x unregistered\n",
@@ -1125,11 +1149,40 @@ static void eva_fastrpc_driver_unregister(uint32_t handle, bool force_exit)
 		return;
 	}
 
-	if ((frpc_node->session_cnt == 0) || force_exit) {
+	if (force_exit) {
+		for (;;) {
+			mutex_lock(&frpc_node->dsp_sessions.lock);
+			if (list_empty(&frpc_node->dsp_sessions.list)) {
+				mutex_unlock(&frpc_node->dsp_sessions.lock);
+				break;
+			}
+			inst = list_first_entry(&frpc_node->dsp_sessions.list,
+				struct msm_cvp_inst, dsp_list);
+			if (!kref_get_unless_zero(&inst->kref)) {
+				mutex_unlock(&frpc_node->dsp_sessions.lock);
+				return;
+			}
+			mutex_unlock(&frpc_node->dsp_sessions.lock);
+			rc = delete_dsp_session(inst, frpc_node);
+			cvp_put_inst(inst);
+			if (rc) {
+				dprintk(CVP_ERR,
+					"%s: retaining FastRPC owner %#x, rc %d\n",
+					__func__, handle, rc);
+				return;
+			}
+		}
+	}
+
+	mutex_lock(&frpc_node->dsp_sessions.lock);
+	empty = list_empty(&frpc_node->dsp_sessions.list);
+	mutex_unlock(&frpc_node->dsp_sessions.lock);
+	if (!empty)
+		return;
+
+	if (frpc_node->session_cnt == 0) {
 		dprintk(CVP_DSP, "%s session cnt %d, force %d\n",
 		__func__, frpc_node->session_cnt, (uint32_t)force_exit);
-
-		DEINIT_MSM_CVP_LIST(&frpc_node->dsp_sessions);
 
 		/* remove list if this is the last session */
 		mutex_lock(&me->fastrpc_driver_list.lock);
@@ -1140,7 +1193,7 @@ static void eva_fastrpc_driver_unregister(uint32_t handle, bool force_exit)
 		mutex_lock(&me->driver_name_lock);
 		eva_fastrpc_driver_release_name(frpc_node);
 		mutex_unlock(&me->driver_name_lock);
-		kfree(frpc_node);
+		kref_put(&frpc_node->refs, cvp_fastrpc_node_release);
 	}
 }
 
@@ -1192,7 +1245,8 @@ void cvp_dsp_send_hfi_queue(void)
 	mutex_lock(&me->tx_lock);
 
 	if (!device->dsp_iface_q_table.align_virtual_addr) {
-		dprintk(CVP_ERR, "%s: DSP HFI queue released\n", __func__);
+		/* HFI init runs before the DSP allocates the queue. */
+		dprintk(CVP_DSP, "%s: HFI queue not allocated yet\n", __func__);
 		goto exit;
 	}
 
@@ -1220,7 +1274,7 @@ void cvp_dsp_send_hfi_queue(void)
 			"%s: Done init of HFI queue headers\n", __func__);
 	}
 
-	rc = cvp_dsp_send_cmd_hfi_queue((phys_addr_t *)addr, size, &rsp);
+	rc = cvp_dsp_send_cmd_hfi_queue(addr, size, &rsp);
 	if (rc) {
 		dprintk(CVP_WARN, "%s: Send HFI Queue failed rc = %d\n",
 			__func__, rc);
@@ -1332,6 +1386,10 @@ static void __dsp_cvp_sess_create(struct cvp_dsp_cmd_msg *cmd)
 	}
 
 	inst->process_id = dsp2cpu_cmd->pid;
+	frpc_node = cvp_find_fastrpc_node_with_handle(dsp2cpu_cmd->pid);
+	if (!frpc_node)
+		goto fail_session_create;
+	eva_fastrpc_driver_add_sess(frpc_node, inst);
 	inst->prop.kernel_mask = dsp2cpu_cmd->kernel_mask;
 	inst->prop.type =  dsp2cpu_cmd->session_type;
 	inst->prop.priority = dsp2cpu_cmd->session_prio;
@@ -1357,19 +1415,16 @@ static void __dsp_cvp_sess_create(struct cvp_dsp_cmd_msg *cmd)
 	cmd->session_cpu_high = (uint32_t)((inst_handle & HIGH32) >> 32);
 	cmd->session_cpu_low = (uint32_t)(inst_handle & LOW32);
 
-	frpc_node = cvp_find_fastrpc_node_with_handle(dsp2cpu_cmd->pid);
-	if (frpc_node)
-		eva_fastrpc_driver_add_sess(frpc_node, inst);
-
 	pid_s = find_get_pid(inst->process_id);
 	if (pid_s == NULL) {
 		dprintk(CVP_WARN, "%s incorrect pid\n", __func__);
 		goto fail_get_pid;
 	}
-	dprintk(CVP_DSP, "%s get pid_s 0x%x from pidA 0x%x\n", __func__,
+	dprintk(CVP_DSP, "%s get pid_s %pK from pidA 0x%x\n", __func__,
 			pid_s, inst->process_id);
 
 	task = get_pid_task(pid_s, PIDTYPE_TGID);
+	put_pid(pid_s);
 	if (!task) {
 		dprintk(CVP_WARN, "%s task doesn't exist\n", __func__);
 		goto fail_get_task;
@@ -1393,7 +1448,10 @@ fail_get_pid:
 fail_get_task:
 fail_get_session_info:
 fail_session_create:
-	msm_cvp_close(inst);
+	rc = msm_cvp_close(inst);
+	if (rc)
+		dprintk(CVP_ERR, "%s: retaining failed DSP session, rc %d\n",
+			__func__, rc);
 fail_msm_cvp_open:
 	/* unregister fastrpc driver */
 	eva_fastrpc_driver_unregister(dsp2cpu_cmd->pid, false);
@@ -1407,8 +1465,6 @@ static void __dsp_cvp_sess_delete(struct cvp_dsp_cmd_msg *cmd)
 	int rc;
 	struct cvp_dsp2cpu_cmd_msg *dsp2cpu_cmd = &me->pending_dsp2cpu_cmd;
 	struct cvp_dsp_fastrpc_driver_entry *frpc_node = NULL;
-	struct task_struct *task = NULL;
-	struct cvp_hfi_device *hdev;
 
 	cmd->ret = 0;
 
@@ -1436,39 +1492,14 @@ static void __dsp_cvp_sess_delete(struct cvp_dsp_cmd_msg *cmd)
 		goto dsp_fail_delete;
 	}
 
-	rc = msm_cvp_session_delete(inst);
+	rc = delete_dsp_session(inst, frpc_node);
 	if (rc) {
-		dprintk(CVP_ERR, "Warning: send Delete Session failed\n");
-		cmd->ret = -1;
-		goto dsp_fail_delete;
-	}
-
-	task = inst->task;
-
-	spin_lock(&inst->core->resources.pm_qos.lock);
-	if (inst->core->resources.pm_qos.off_vote_cnt > 0)
-		inst->core->resources.pm_qos.off_vote_cnt--;
-	else
-		dprintk(CVP_WARN, "%s Unexpected pm_qos off vote %d\n",
-			__func__,
-			inst->core->resources.pm_qos.off_vote_cnt);
-	spin_unlock(&inst->core->resources.pm_qos.lock);
-
-	hdev = inst->core->device;
-	call_hfi_op(hdev, pm_qos_update, hdev->hfi_device_data);
-
-	rc = msm_cvp_close(inst);
-	if (rc) {
-		dprintk(CVP_ERR, "Warning: Failed to close cvp instance\n");
 		cmd->ret = -1;
 		goto dsp_fail_delete;
 	}
 
 	/* unregister fastrpc driver */
 	eva_fastrpc_driver_unregister(dsp2cpu_cmd->pid, false);
-
-	if (task)
-		put_task_struct(task);
 
 	dprintk(CVP_DSP, "%s DSP2CPU_DETELE_SESSION Done\n", __func__);
 dsp_fail_delete:
@@ -1494,7 +1525,7 @@ static void __dsp_cvp_power_req(struct cvp_dsp_cmd_msg *cmd)
 			dsp2cpu_cmd->session_cpu_low);
 
 	if (!inst || !is_cvp_inst_valid(inst)) {
-		dprintk(CVP_ERR, "%s incorrect session ID %llx\n", __func__, inst);
+		dprintk(CVP_ERR, "%s incorrect session ID %pK\n", __func__, inst);
 		cmd->ret = -1;
 		goto dsp_fail_power_req;
 	}
@@ -1676,6 +1707,11 @@ static void __dsp_cvp_mem_alloc(struct cvp_dsp_cmd_msg *cmd)
 			dsp2cpu_cmd->session_cpu_high,
 			dsp2cpu_cmd->session_cpu_low);
 
+	if (!inst || !is_cvp_inst_valid(inst)) {
+		dprintk(CVP_ERR, "%s incorrect session ID %pK\n", __func__, inst);
+		goto fail_fastrpc_node;
+	}
+
 	buf = kmem_cache_zalloc(cvp_driver->buf_cache, GFP_KERNEL);
 	if (!buf)
 		goto fail_kzalloc_buf;
@@ -1714,9 +1750,22 @@ static void __dsp_cvp_mem_alloc(struct cvp_dsp_cmd_msg *cmd)
 	return;
 
 fail_fastrpc_dev_map_dma:
-	cvp_release_dsp_buffers(inst, buf);
+	rc = cvp_release_dsp_buffers(inst, buf);
+	if (rc)
+		goto retain_failed_buffer;
 fail_allocate_dsp_buf:
+	if (buf->smem)
+		goto retain_failed_buffer;
 	kmem_cache_free(cvp_driver->buf_cache, buf);
+	goto fail_kzalloc_buf;
+
+retain_failed_buffer:
+	/* Allocation/reclaim failure does not transfer ownership away. */
+	mutex_lock(&inst->cvpdspbufs.lock);
+	list_add_tail(&buf->list, &inst->cvpdspbufs.list);
+	mutex_unlock(&inst->cvpdspbufs.lock);
+	dprintk(CVP_ERR, "%s: retaining failed DSP allocation, rc %d\n",
+		__func__, rc);
 fail_kzalloc_buf:
 fail_fastrpc_node:
 	cmd->ret = -1;
@@ -1737,7 +1786,7 @@ static void __dsp_cvp_mem_free(struct cvp_dsp_cmd_msg *cmd)
 	struct fastrpc_device *frpc_device = NULL;
 	struct cvp_dsp_fastrpc_driver_entry *frpc_node = NULL;
 
-	cmd->ret = 0;
+	cmd->ret = -1;
 
 	dprintk(CVP_DSP,
 		"%s sess id 0x%x, low 0x%x, high 0x%x, pid 0x%x\n",
@@ -1749,7 +1798,7 @@ static void __dsp_cvp_mem_free(struct cvp_dsp_cmd_msg *cmd)
 	inst = (struct msm_cvp_inst *)ptr_dsp2cpu(
 			dsp2cpu_cmd->session_cpu_high,
 			dsp2cpu_cmd->session_cpu_low);
-	if (!inst) {
+	if (!inst || !is_cvp_inst_valid(inst)) {
 		dprintk(CVP_ERR, "%s Failed to get inst\n",
 			__func__);
 		cmd->ret = -1;
@@ -1772,7 +1821,7 @@ static void __dsp_cvp_mem_free(struct cvp_dsp_cmd_msg *cmd)
 		dprintk(CVP_DSP, "fd in list 0x%x, fd from dsp 0x%x\n",
 					buf->fd, dsp2cpu_cmd->sbuf.fd);
 
-		if (!buf->smem) {
+		if (buf->ownership != DSP || !buf->smem) {
 			dprintk(CVP_DSP, "Empyt smem\n");
 			continue;
 		}
@@ -1782,7 +1831,7 @@ static void __dsp_cvp_mem_free(struct cvp_dsp_cmd_msg *cmd)
 			dprintk(CVP_DSP, "%s find device addr 0x%x\n",
 				__func__, buf->smem->device_addr);
 
-			rc = eva_fastrpc_dev_unmap_dma(frpc_device, buf);
+			rc = cvp_release_dsp_internal_buf(inst, frpc_device, buf);
 			if (rc) {
 				dprintk(CVP_ERR,
 					"%s Failed to unmap buffer 0x%x\n",
@@ -1791,23 +1840,14 @@ static void __dsp_cvp_mem_free(struct cvp_dsp_cmd_msg *cmd)
 				goto fail_fastrpc_dev_unmap_dma;
 			}
 
-			rc = cvp_release_dsp_buffers(inst, buf);
-			if (rc) {
-				dprintk(CVP_ERR,
-					"%s Failed to free buffer 0x%x\n",
-					__func__, rc);
-				cmd->ret = -1;
-				goto fail_release_buf;
-			}
-
 			list_del(&buf->list);
 
 			kmem_cache_free(cvp_driver->buf_cache, buf);
+			cmd->ret = 0;
 			break;
 		}
 	}
 
-fail_release_buf:
 fail_fastrpc_dev_unmap_dma:
 	mutex_unlock(&buf_list->lock);
 }
@@ -1944,7 +1984,6 @@ wait_dsp:
 	goto wait_dsp;
 exit:
 	dprintk(CVP_DBG, "dsp thread exit\n");
-	do_exit(rc);
 	return rc;
 }
 
@@ -1975,7 +2014,7 @@ int cvp_dsp_device_init(void)
 	mutex_init(&me->driver_name_lock);
 	for (i = 0; i < MAX_FASTRPC_DRIVER_NUM; i++) {
 		me->cvp_fastrpc_name[i].status = DRIVER_NAME_AVAILABLE;
-		snprintf(me->cvp_fastrpc_name[i].name, sizeof(name), name);
+		snprintf(me->cvp_fastrpc_name[i].name, sizeof(name), "%s", name);
 		name[11]++;
 	}
 
@@ -1989,10 +2028,13 @@ int cvp_dsp_device_init(void)
 	snprintf(tname, sizeof(tname), "cvp-dsp-thread");
 	me->state = DSP_UNINIT;
 	me->dsp_thread = kthread_run(cvp_dsp_thread, me, tname);
-	if (!me->dsp_thread) {
-		dprintk(CVP_ERR, "%s create %s fail", __func__, tname);
-		rc = -ECHILD;
+	if (IS_ERR(me->dsp_thread)) {
+		rc = PTR_ERR(me->dsp_thread);
+		me->dsp_thread = NULL;
+		dprintk(CVP_ERR, "%s create %s failed: %d\n",
+			__func__, tname, rc);
 		me->state = DSP_INVALID;
+		unregister_rpmsg_driver(&cvp_dsp_rpmsg_client);
 		goto register_bail;
 	}
 	return 0;

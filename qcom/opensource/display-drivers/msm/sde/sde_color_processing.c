@@ -1164,8 +1164,8 @@ static int _sde_cp_cache_range_property(struct drm_crtc *crtc,
 	if (!cstate->cp_range_payload[prop_node->feature].addr ||
 		cstate->cp_range_payload[prop_node->feature].len
 		!= blob_ptr->length) {
-		DRM_ERROR("invalid addr %pK exp len %d act %d feature is %d\n",
-			cstate->cp_range_payload[prop_node->feature].addr,
+		DRM_ERROR("invalid addr %pK exp len %zu act %d feature is %d\n",
+			(void *)(uintptr_t)cstate->cp_range_payload[prop_node->feature].addr,
 			blob_ptr->length,
 			cstate->cp_range_payload[prop_node->feature].len,
 			prop_node->feature);
@@ -2455,7 +2455,7 @@ int sde_cp_crtc_set_property(struct drm_crtc *crtc,
 
 	if (cstate->cp_prop_cnt >= ARRAY_SIZE(cstate->cp_dirty_list) ||
 	    prop_node->feature >= SDE_CP_CRTC_MAX_FEATURES) {
-		DRM_ERROR("invalid cnt %d exp %d feature %d\n",
+		DRM_ERROR("invalid cnt %d exp %zu feature %d\n",
 		    cstate->cp_prop_cnt, ARRAY_SIZE(cstate->cp_dirty_list),
 		    prop_node->feature);
 		return -EINVAL;
@@ -4980,4 +4980,3 @@ void sde_cp_set_skip_blend_plane_info(struct drm_crtc *drm_crtc,
 	crtc->skip_blend_plane_w = skip_blend->width;
 	mutex_unlock(&crtc->crtc_cp_lock);
 }
-

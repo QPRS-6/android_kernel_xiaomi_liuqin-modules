@@ -13,21 +13,22 @@
 
 /*
  * debugfs_create_bool() and friends return void in this kernel, but this code
- * checks the returned dentry. Wrap it so the checks keep working (a NULL
- * dentry is reported as "no error").
+ * checks the returned dentry. Wrap it to return the non-NULL parent so the
+ * IS_ERR_OR_NULL() checks keep treating creation as success (these debugfs
+ * helpers never fail and never return an error dentry).
  */
 static inline struct dentry *dp_debugfs_create_bool(const char *name,
 		umode_t mode, struct dentry *parent, bool *value)
 {
 	debugfs_create_bool(name, mode, parent, value);
-	return NULL;
+	return parent;
 }
 
 static inline struct dentry *dp_debugfs_create_ulong(const char *name,
 		umode_t mode, struct dentry *parent, unsigned long *value)
 {
 	debugfs_create_ulong(name, mode, parent, value);
-	return NULL;
+	return parent;
 }
 #include "dp_aux.h"
 #include "dp_debug.h"

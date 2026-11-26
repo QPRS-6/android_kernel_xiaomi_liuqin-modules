@@ -22,6 +22,7 @@
 #include "msm_kms.h"
 
 #include <drm/drm_drv.h>
+#include <drm/drm_prime.h>
 
 #include <linux/qcom-dma-mapping.h>
 #include <linux/dma-buf.h>
@@ -90,15 +91,9 @@ struct dma_resv *msm_gem_prime_res_obj(struct drm_gem_object *obj)
 struct drm_gem_object *msm_gem_prime_import(struct drm_device *dev,
 					    struct dma_buf *dma_buf)
 {
-	struct dma_buf_attachment *attach;
-	struct sg_table *sgt = NULL;
-	struct drm_gem_object *obj;
-	struct device *attach_dev = NULL;
+	struct device *attach_dev;
 	struct msm_drm_private *priv;
 	struct msm_kms *kms;
-	int ret;
-	bool lazy_unmap = true;
-	u32 domain;
 
 	if (!dma_buf || !dev->dev_private)
 		return ERR_PTR(-EINVAL);
@@ -106,100 +101,32 @@ struct drm_gem_object *msm_gem_prime_import(struct drm_device *dev,
 	priv = dev->dev_private;
 	kms = priv->kms;
 
-	if (dma_buf->priv && !dma_buf->ops->begin_cpu_access) {
-		obj = dma_buf->priv;
-		if (obj->dev == dev) {
-			/*
-			 * Importing dmabuf exported from out own gem increases
-			 * refcount on gem itself instead of f_count of dmabuf.
-			 */
-			drm_gem_object_get(obj);
-			return obj;
-		}
-	}
-
-	if (!dev->driver->gem_prime_import_sg_table) {
-		DRM_ERROR("NULL gem_prime_import_sg_table\n");
+	if (!kms || !kms->funcs || !kms->funcs->get_address_space_device) {
+		DRM_ERROR("invalid kms ops\n");
 		return ERR_PTR(-EINVAL);
 	}
 
-	get_dma_buf(dma_buf);
-
-	if (!kms || !kms->funcs->get_address_space_device) {
-		DRM_ERROR("invalid kms ops\n");
-		ret = -EINVAL;
-		goto fail_put;
-	}
-
 	/*
-	 * - attach default drm device for all S2 only buffers or
-	 *   when IOMMU is not available
-	 * - avoid using lazying unmap feature as it doesn't add
-	 * any value without nested translations
+	 * PRIME must attach to the display context bank, not the DRM platform
+	 * device: the latter has no DMA domain and cannot address high RAM.
+	 * A temporarily detached context bank must not fall back to physical DMA.
 	 */
-	if (!iommu_present(&platform_bus_type)) {
-		attach_dev = dev->dev;
-		lazy_unmap = false;
-	} else {
-		domain = MSM_SMMU_DOMAIN_UNSECURE;
-		attach_dev = kms->funcs->get_address_space_device(kms, domain);
+	attach_dev = dev->dev;
+	if (iommu_present(&platform_bus_type)) {
+		attach_dev = kms->funcs->get_address_space_device(kms,
+						MSM_SMMU_DOMAIN_UNSECURE);
+		if (IS_ERR(attach_dev))
+			return ERR_CAST(attach_dev);
+		if (!attach_dev)
+			return ERR_PTR(-EAGAIN);
 	}
 
+	dev_info_once(dev->dev, "PRIME attachment device selected: %s\n",
+		      dev_name(attach_dev));
 	/*
-	 * While transitioning from secure use-cases, the secure/non-secure
-	 * context bank might still not be attached back, while the
-	 * prime_fd_to_handle call is made for the next frame. Attach those
-	 * buffers to default drm device and reattaching with the correct
-	 * context-bank will be handled in msm_gem_delayed_import.
+	 * The 6.6 helper owns attachment/refcount unwind, recognizes only actual
+	 * DRM exports for the self-import shortcut, locks dma_resv for map/unmap,
+	 * and shares the exporter's reservation object with the imported GEM.
 	 */
-	if (!attach_dev) {
-		DRM_DEBUG("attaching dma buf with default drm device\n");
-		attach_dev = dev->dev;
-	}
-
-	attach = dma_buf_attach(dma_buf, attach_dev);
-	if (IS_ERR(attach)) {
-		DRM_ERROR("dma_buf_attach failure, err=%ld\n", PTR_ERR(attach));
-		return ERR_CAST(attach);
-	}
-
-	/*
-	 * For cached buffers where CPU access is required, dma_map_attachment
-	 * must be called now to allow user-space to perform cpu sync begin/end
-	 * otherwise do delayed mapping during the commit.
-	 */
-	if (lazy_unmap)
-		attach->dma_map_attrs |= DMA_ATTR_DELAYED_UNMAP;
-	sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
-	if (IS_ERR(sgt)) {
-		ret = PTR_ERR(sgt);
-		DRM_ERROR(
-		"dma_buf_map_attachment failure, err=%d\n", ret);
-		goto fail_detach;
-	}
-
-	/*
-	 * If importing a NULL sg table (i.e. for uncached buffers),
-	 * create a drm gem object with only the dma buf attachment.
-	 */
-	obj = dev->driver->gem_prime_import_sg_table(dev, attach, sgt);
-	if (IS_ERR(obj)) {
-		ret = PTR_ERR(obj);
-		DRM_ERROR("gem_prime_import_sg_table failure, err=%d\n", ret);
-		goto fail_unmap;
-	}
-
-	obj->import_attach = attach;
-
-	return obj;
-
-fail_unmap:
-	if (sgt)
-		dma_buf_unmap_attachment(attach, sgt, DMA_BIDIRECTIONAL);
-fail_detach:
-	dma_buf_detach(dma_buf, attach);
-fail_put:
-	dma_buf_put(dma_buf);
-
-	return ERR_PTR(ret);
+	return drm_gem_prime_import_dev(dev, dma_buf, attach_dev);
 }

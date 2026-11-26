@@ -770,8 +770,10 @@ static int _sde_kms_release_shared_buffer(unsigned int mem_addr,
 	pfn_start = mem_addr >> PAGE_SHIFT;
 	pfn_end = (mem_addr + splash_buffer_size) >> PAGE_SHIFT;
 
-	/* memblock_free() returns void since 6.1 */
-	memblock_free((void *)mem_addr, splash_buffer_size);
+	/* 6.6 memblock_free() takes a linear virtual address, not the old
+	 * physical-address argument. Preserve the original physical range.
+	 */
+	memblock_free(phys_to_virt((phys_addr_t)mem_addr), splash_buffer_size);
 	for (pfn_idx = pfn_start; pfn_idx < pfn_end; pfn_idx++)
 		free_reserved_page(pfn_to_page(pfn_idx));
 
@@ -4324,7 +4326,6 @@ static int _sde_kms_mmu_init(struct sde_kms *sde_kms)
 {
 	struct msm_mmu *mmu;
 	int i, ret;
-	int early_map = 0;
 
 	if (!sde_kms || !sde_kms->dev || !sde_kms->dev->dev)
 		return -EINVAL;
@@ -4362,11 +4363,18 @@ static int _sde_kms_mmu_init(struct sde_kms *sde_kms)
 		}
 
 		/*
-		 * disable early-map which would have been enabled during
-		 * bootup by smmu through the device-tree hint for cont-spash
+		 * The DT early-map hint delays stage-1 translation while the
+		 * bootloader splash uses physical addresses. Publish its identity
+		 * mappings first, then enable translation through the real 6.6
+		 * QCOM API before any non-identity framebuffer or LUTDMA IOVA is
+		 * used. Merely creating a software domain does not enable it.
 		 */
-		/* DOMAIN_ATTR_EARLY_MAP is downstream only, nothing to undo */
-		(void)early_map;
+		ret = msm_smmu_enable_s1_translation(mmu);
+		if (ret) {
+			SDE_ERROR("failed to finish early-map for domain %d: %d\n",
+					i, ret);
+			goto early_map_fail;
+		}
 	}
 
 	sde_kms->base.aspace = sde_kms->aspace[0];
@@ -4651,7 +4659,7 @@ static int _sde_kms_get_demura_plane_data(struct sde_splash_data *data)
 			continue;
 
 		} else if (!mem->splash_buf_base || !mem->splash_buf_size) {
-			SDE_ERROR("mem for disp %d invalid: add:%lx size:%lx\n",
+			SDE_ERROR("mem for disp %d invalid: add:%lx size:%x\n",
 					(i+1), mem->splash_buf_base,
 					mem->splash_buf_size);
 			continue;

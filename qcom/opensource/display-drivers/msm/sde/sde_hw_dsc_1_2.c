@@ -11,6 +11,7 @@
 #include "sde_hw_pingpong.h"
 #include "sde_dbg.h"
 #include "sde_kms.h"
+#include "msm_firstcommit_diag.h"
 
 
 #define DSC_CMN_MAIN_CNF           0x00
@@ -133,6 +134,7 @@ static void sde_hw_dsc_config(struct sde_hw_dsc *hw_dsc,
 	u32 idx;
 	u32 data = 0;
 	u32 bpp;
+	static atomic_t diag_count = ATOMIC_INIT(0);
 
 	if (!hw_dsc || !dsc)
 		return;
@@ -243,6 +245,20 @@ static void sde_hw_dsc_config(struct sde_hw_dsc *hw_dsc,
 	data |= (dsc->config.rc_tgt_offset_low & 0xf) << 24;
 
 	SDE_REG_WRITE(dsc_c, DSC_RC_CONFIG + idx, data);
+	if (msm_firstcommit_diag_take(&diag_count))
+		pr_info("SDE_DSC_HW dsc=%u enc_base=%x pic=%08x hrd=%08x bpg=%08x offsets=%08x scale=%08x expected_hrd=%08x expected_bpg=%08x expected_offsets=%08x\n",
+				hw_dsc->idx, idx,
+				SDE_REG_READ(dsc_c, DSC_PICTURE_SIZE + idx),
+				SDE_REG_READ(dsc_c, DSC_HRD_DELAYS + idx),
+				SDE_REG_READ(dsc_c, DSC_RC_OFFSETS_1 + idx),
+				SDE_REG_READ(dsc_c, DSC_RC_OFFSETS_2 + idx),
+				SDE_REG_READ(dsc_c, DSC_RC_SCALE_INC_DEC + idx),
+				(dsc->config.initial_xmit_delay & 0xffff) |
+				((dsc->config.initial_dec_delay & 0xffff) << 16),
+				(dsc->config.first_line_bpg_offset & 0x1f) |
+				((dsc->config.second_line_bpg_offset & 0x1f) << 5),
+				(dsc->config.nfl_bpg_offset & 0xffff) |
+				((dsc->config.slice_bpg_offset & 0xffff) << 16));
 
 	/* program the dsc wrapper */
 	if (_dsc_subblk_offset(hw_dsc, SDE_DSC_CTL, &idx))
@@ -356,4 +372,3 @@ void sde_dsc1_2_setup_ops(struct sde_hw_dsc_ops *ops,
 	ops->dsc_config_thresh = sde_hw_dsc_config_thresh;
 	ops->bind_pingpong_blk = sde_hw_dsc_bind_pingpong_blk;
 }
-

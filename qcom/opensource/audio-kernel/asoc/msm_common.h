@@ -14,6 +14,9 @@
 
 #include <sound/soc.h>
 #include <sound/pcm.h>
+#include <linux/pm_qos.h>
+
+#define MSM_AUDIO_QOS_CORES 2
 
 enum {
 	MI2S = 0,
@@ -51,6 +54,18 @@ struct msm_common_pdata {
 	uint32_t is_audio_hw_vote_required[MI2S_TDM_AUXPCM_MAX];
 	uint32_t tdm_clk_attribute[MI2S_TDM_AUXPCM_MAX];
 	uint32_t mi2s_clk_attribute[MI2S_TDM_AUXPCM_MAX];
+	/* Private machine-module state; not an inter-module or userspace ABI. */
+	struct mutex state_lock;
+	bool state_live;
+	bool deinitialized;
+	struct mutex qos_lock;
+	struct mutex hw_vote_lock;
+	bool hw_vote_active[MI2S_TDM_AUXPCM_MAX];
+	struct dev_pm_qos_request audio_qos_req[MSM_AUDIO_QOS_CORES];
+	struct device *audio_qos_dev[MSM_AUDIO_QOS_CORES];
+	unsigned int num_qos_requests;
+	unsigned int qos_client_active_cnt;
+	bool pm_qos_controls_registered;
 };
 
 int snd_card_notify_user(snd_card_status_t card_status);
@@ -61,6 +76,7 @@ void msm_common_set_pdata(struct snd_soc_card *card,
 			  struct msm_common_pdata *pdata);
 
 int snd_card_sysfs_init(void);
+void snd_card_sysfs_deinit(void);
 
 int msm_common_snd_hw_params(struct snd_pcm_substream *substream,
 			struct snd_pcm_hw_params *params);

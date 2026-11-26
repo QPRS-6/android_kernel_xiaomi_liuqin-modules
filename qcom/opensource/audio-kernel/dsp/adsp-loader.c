@@ -43,7 +43,14 @@ static ssize_t adsp_ssr_store(struct kobject *kobj,
 	const char *buf, size_t count);
 
 struct adsp_loader_private {
-	void *pil_h;
+	struct rproc *pil_h;
+	struct rproc *proc_img;
+	struct platform_device *pdev;
+	struct work_struct work;
+	struct mutex lock;
+	bool boot_owned;
+	bool proc_img_boot_owned;
+	bool sysfs_registered;
 	struct kobject *boot_adsp_obj;
 	struct attribute_group *attr_group;
 	char *adsp_fw_name;
@@ -61,70 +68,50 @@ static struct attribute *attrs[] = {
 	NULL,
 };
 
-static struct work_struct adsp_ldr_work;
 static struct platform_device *adsp_private;
+static DEFINE_MUTEX(adsp_loader_mutex);
 static void adsp_loader_unload(struct platform_device *pdev);
 
 
-static void adsp_load_fw(struct work_struct *adsp_ldr_work)
+static void adsp_load_fw(struct work_struct *work)
 {
-	struct platform_device *pdev = adsp_private;
-	struct adsp_loader_private *priv = NULL;
+	struct adsp_loader_private *priv = container_of(work, struct adsp_loader_private, work);
+	struct platform_device *pdev = priv->pdev;
 	const char *adsp_dt = "qcom,adsp-state";
 	int rc = 0;
 	u32 adsp_state;
-	struct property *prop;
-	int size;
-	phandle rproc_phandle;
-	struct rproc *rproc;
-
-	if (!pdev) {
-		dev_err(&pdev->dev, "%s: Platform device null\n", __func__);
-		goto fail;
-	}
+	mutex_lock(&priv->lock);
 
 	if (!pdev->dev.of_node) {
+		rc = -ENODEV;
 		dev_err(&pdev->dev,
 			"%s: Device tree information missing\n", __func__);
-		goto fail;
-	}
-
-	priv = platform_get_drvdata(pdev);
-	if (!priv) {
-		dev_err(&pdev->dev,
-		" %s: Private data get failed\n", __func__);
 		goto fail;
 	}
 
 	rc = of_property_read_u32(pdev->dev.of_node, adsp_dt, &adsp_state);
 	if (rc) {
 		dev_err(&pdev->dev,
-			"%s: ADSP state = %x\n", __func__, adsp_state);
+			"%s: missing ADSP state, errno=%d\n", __func__, rc);
 		goto fail;
 	}
 
-	prop = of_find_property(pdev->dev.of_node, "qcom,proc-img-to-load",
-					&size);
-	if (!prop) {
+	if (!priv->proc_img) {
 		dev_dbg(&pdev->dev,
 			"%s: loading default image ADSP\n", __func__);
 		goto load_adsp;
 	}
 
-	rproc_phandle = be32_to_cpup(prop->value);
-	priv->pil_h = rproc_get_by_phandle(rproc_phandle);
-	if (!priv->pil_h)
-		goto fail;
-
-	rproc = priv->pil_h;
-	if (!strcmp(rproc->name, "modem")) {
+	if (!strcmp(priv->proc_img->name, "modem")) {
 		if (adsp_state == SPF_SUBSYS_DOWN) {
-			rc = rproc_boot(priv->pil_h);
-			if (IS_ERR(priv->pil_h) || rc) {
+			if (!priv->proc_img_boot_owned)
+				rc = rproc_boot(priv->proc_img);
+			if (rc) {
 				dev_err(&pdev->dev, "%s: pil get failed,\n",
 					__func__);
 				goto fail;
 			}
+			priv->proc_img_boot_owned = true;
 
 		} else if (adsp_state == SPF_SUBSYS_LOADED) {
 			dev_dbg(&pdev->dev,
@@ -138,6 +125,8 @@ load_adsp:
 	{
 		adsp_state = spf_core_is_apm_ready();
 		if (adsp_state == SPF_SUBSYS_DOWN) {
+			if (priv->boot_owned)
+				goto done;
 			if (!priv->adsp_fw_name) {
 				dev_info(&pdev->dev, "%s: Load default ADSP\n",
 					__func__);
@@ -158,22 +147,27 @@ load_adsp:
 					__func__);
 				goto fail;
 			}
+			priv->boot_owned = true;
 		} else if (adsp_state == SPF_SUBSYS_LOADED) {
 			dev_dbg(&pdev->dev,
 				"%s: ADSP state = %x\n", __func__, adsp_state);
 		}
 
 		dev_dbg(&pdev->dev, "%s: Q6/ADSP image is loaded\n", __func__);
-		return;
+		goto done;
 	}
 
 fail:
-	dev_err(&pdev->dev, "%s: Q6 image loading failed\n", __func__);
+	dev_err(&pdev->dev, "%s: Q6 image loading failed, errno=%d\n", __func__, rc);
+done:
+	mutex_unlock(&priv->lock);
 }
 
 static void adsp_loader_do(struct platform_device *pdev)
 {
-	schedule_work(&adsp_ldr_work);
+	struct adsp_loader_private *priv = platform_get_drvdata(pdev);
+
+	schedule_work(&priv->work);
 }
 
 static ssize_t adsp_ssr_store(struct kobject *kobj,
@@ -183,14 +177,8 @@ static ssize_t adsp_ssr_store(struct kobject *kobj,
 {
 	int ssr_command = 0;
 	struct rproc *adsp_dev = NULL;
-	struct platform_device *pdev = adsp_private;
+	struct platform_device *pdev;
 	struct adsp_loader_private *priv = NULL;
-
-	dev_dbg(&pdev->dev, "%s: going to call adsp ssr\n ", __func__);
-
-	priv = platform_get_drvdata(pdev);
-	if (!priv)
-		return -EINVAL;
 
 	if (kstrtoint(buf, 10, &ssr_command) < 0)
 		return -EINVAL;
@@ -198,16 +186,30 @@ static ssize_t adsp_ssr_store(struct kobject *kobj,
 	if (ssr_command != SSR_RESET_CMD)
 		return -EINVAL;
 
-	adsp_dev = (struct rproc *)priv->pil_h;
-	if (!adsp_dev)
+	mutex_lock(&adsp_loader_mutex);
+	pdev = adsp_private;
+	if (!pdev) {
+		mutex_unlock(&adsp_loader_mutex);
+		return -ENODEV;
+	}
+	priv = platform_get_drvdata(pdev);
+	adsp_dev = priv->pil_h;
+	cancel_work_sync(&priv->work);
+	mutex_lock(&priv->lock);
+	if (!priv->boot_owned) {
+		mutex_unlock(&priv->lock);
+		mutex_unlock(&adsp_loader_mutex);
 		return -EINVAL;
+	}
 
 	dev_err(&pdev->dev, "requesting for ADSP restart\n");
 
 	rproc_shutdown(adsp_dev);
-	adsp_loader_do(adsp_private);
-
-	dev_dbg(&pdev->dev, "%s :: ADSP restarted\n", __func__);
+	priv->boot_owned = false;
+	mutex_unlock(&priv->lock);
+	adsp_loader_do(pdev);
+	dev_dbg(&pdev->dev, "%s: real ADSP restart queued; completion not claimed\n", __func__);
+	mutex_unlock(&adsp_loader_mutex);
 	return count;
 }
 
@@ -218,9 +220,16 @@ static ssize_t adsp_boot_store(struct kobject *kobj,
 {
 	int boot = 0;
 
-	if (sscanf(buf, "%du", &boot) != 1) {
+	if (kstrtoint(buf, 10, &boot)) {
 		pr_err("%s: failed to read boot info from string\n", __func__);
 		return -EINVAL;
+	}
+	if (boot != BOOT_CMD && boot != IMAGE_UNLOAD_CMD)
+		return -EINVAL;
+	mutex_lock(&adsp_loader_mutex);
+	if (!adsp_private) {
+		mutex_unlock(&adsp_loader_mutex);
+		return -ENODEV;
 	}
 
 	if (boot == BOOT_CMD) {
@@ -230,6 +239,7 @@ static ssize_t adsp_boot_store(struct kobject *kobj,
 		pr_debug("%s: going to call adsp_unloader\n", __func__);
 		adsp_loader_unload(adsp_private);
 	}
+	mutex_unlock(&adsp_loader_mutex);
 	return count;
 }
 
@@ -242,17 +252,24 @@ static void adsp_loader_unload(struct platform_device *pdev)
 	if (!priv)
 		return;
 
-	if (priv->pil_h) {
+	cancel_work_sync(&priv->work);
+	mutex_lock(&priv->lock);
+	if (priv->boot_owned) {
 		rproc_shutdown(priv->pil_h);
+		priv->boot_owned = false;
 	}
+	if (priv->proc_img_boot_owned) {
+		rproc_shutdown(priv->proc_img);
+		priv->proc_img_boot_owned = false;
+	}
+	mutex_unlock(&priv->lock);
 }
 
-static int adsp_loader_init_sysfs(struct platform_device *pdev)
+static int adsp_loader_init_sysfs(struct platform_device *pdev, struct rproc *adsp)
 {
 	int ret = -EINVAL;
 	struct adsp_loader_private *priv = NULL;
 
-	adsp_private = NULL;
 	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv) {
 		ret = -ENOMEM;
@@ -261,7 +278,10 @@ static int adsp_loader_init_sysfs(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, priv);
 
-	priv->pil_h = NULL;
+	priv->pil_h = adsp;
+	priv->pdev = pdev;
+	mutex_init(&priv->lock);
+	INIT_WORK(&priv->work, adsp_load_fw);
 	priv->boot_adsp_obj = NULL;
 	priv->attr_group = devm_kzalloc(&pdev->dev,
 				sizeof(*(priv->attr_group)),
@@ -281,23 +301,16 @@ static int adsp_loader_init_sysfs(struct platform_device *pdev)
 		goto error_return;
 	}
 
-	ret = sysfs_create_group(priv->boot_adsp_obj, priv->attr_group);
-	if (ret) {
-		dev_err(&pdev->dev, "%s: sysfs create group failed %d\n",
-							__func__, ret);
-		goto error_return;
-	}
-
-	adsp_private = pdev;
-
 	return 0;
 
 error_return:
 
 	if (priv->boot_adsp_obj) {
-		kobject_del(priv->boot_adsp_obj);
+		kobject_put(priv->boot_adsp_obj);
 		priv->boot_adsp_obj = NULL;
 	}
+	mutex_destroy(&priv->lock);
+	platform_set_drvdata(pdev, NULL);
 
 	return ret;
 }
@@ -311,16 +324,24 @@ static int adsp_loader_remove(struct platform_device *pdev)
 	if (!priv)
 		return 0;
 
-	if (priv->pil_h) {
-		rproc_shutdown(priv->pil_h);
-		priv->pil_h = NULL;
-	}
+	mutex_lock(&adsp_loader_mutex);
+	if (adsp_private == pdev)
+		adsp_private = NULL;
+	mutex_unlock(&adsp_loader_mutex);
 
 	if (priv->boot_adsp_obj) {
-		sysfs_remove_group(priv->boot_adsp_obj, priv->attr_group);
-		kobject_del(priv->boot_adsp_obj);
+		if (priv->sysfs_registered)
+			sysfs_remove_group(priv->boot_adsp_obj, priv->attr_group);
+		kobject_put(priv->boot_adsp_obj);
 		priv->boot_adsp_obj = NULL;
 	}
+	adsp_loader_unload(pdev);
+	if (priv->proc_img)
+		rproc_put(priv->proc_img);
+	rproc_put(priv->pil_h);
+	priv->pil_h = NULL;
+	mutex_destroy(&priv->lock);
+	platform_set_drvdata(pdev, NULL);
 
 	return 0;
 }
@@ -351,6 +372,8 @@ static int adsp_loader_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "Missing remotproc handle\n");
 		return -ENOPARAM;
 	}
+	if (size != sizeof(__be32))
+		return -EINVAL;
 	rproc_phandle = be32_to_cpup(prop->value);
 	adsp = rproc_get_by_phandle(rproc_phandle);
 	if (!adsp) {
@@ -358,7 +381,7 @@ static int adsp_loader_probe(struct platform_device *pdev)
 		return -EPROBE_DEFER;
 	}
 
-	ret = adsp_loader_init_sysfs(pdev);
+	ret = adsp_loader_init_sysfs(pdev, adsp);
 	if (ret != 0) {
 		dev_err(&pdev->dev, "%s: Error in initing sysfs\n", __func__);
 		rproc_put(adsp);
@@ -366,11 +389,26 @@ static int adsp_loader_probe(struct platform_device *pdev)
 	}
 
 	priv = platform_get_drvdata(pdev);
-	priv->pil_h = adsp;
+	prop = of_find_property(pdev->dev.of_node, "qcom,proc-img-to-load", &size);
+	if (prop) {
+		if (size != sizeof(__be32)) {
+			ret = -EINVAL;
+			goto fail_probe;
+		}
+		priv->proc_img = rproc_get_by_phandle(be32_to_cpup(prop->value));
+		if (!priv->proc_img) {
+			ret = -EPROBE_DEFER;
+			goto fail_probe;
+		}
+	}
 
 	/* get adsp variant idx */
 	cell = nvmem_cell_get(&pdev->dev, "adsp_variant");
 	if (IS_ERR_OR_NULL(cell)) {
+		if (IS_ERR(cell) && PTR_ERR(cell) != -ENOENT && PTR_ERR(cell) != -ENODEV) {
+			ret = PTR_ERR(cell);
+			goto fail_probe;
+		}
 		dev_dbg(&pdev->dev, "%s: FAILED to get nvmem cell \n",
 			__func__);
 
@@ -415,13 +453,15 @@ static int adsp_loader_probe(struct platform_device *pdev)
 	nvmem_cell_put(cell);
 	if (IS_ERR_OR_NULL(buf)) {
 		dev_dbg(&pdev->dev, "%s: FAILED to read nvmem cell \n", __func__);
-		goto wqueue;
+		ret = IS_ERR(buf) ? PTR_ERR(buf) : -EIO;
+		goto fail_probe;
 	}
 	if (len <= 0 || len > sizeof(u32)) {
-		dev_dbg(&pdev->dev, "%s: nvmem cell length out of range: %d\n",
+		dev_dbg(&pdev->dev, "%s: nvmem cell length out of range: %zu\n",
 			__func__, len);
 		kfree(buf);
-		goto wqueue;
+		ret = -EINVAL;
+		goto fail_probe;
 	}
 	memcpy(&adsp_var_idx, buf, len);
 	dev_info(&pdev->dev, "%s: adsp variant fuse reg value: 0x%x\n",
@@ -483,13 +523,27 @@ static int adsp_loader_probe(struct platform_device *pdev)
 		}
 	}
 wqueue:
-	INIT_WORK(&adsp_ldr_work, adsp_load_fw);
 	if (adsp_fw_bit_values)
 		devm_kfree(&pdev->dev, adsp_fw_bit_values);
 	if (adsp_fw_name_array)
 		devm_kfree(&pdev->dev, adsp_fw_name_array);
 
-	return 0;
+	mutex_lock(&adsp_loader_mutex);
+	if (adsp_private) {
+		mutex_unlock(&adsp_loader_mutex);
+		ret = -EBUSY;
+		goto fail_probe;
+	}
+	adsp_private = pdev;
+	mutex_unlock(&adsp_loader_mutex);
+	ret = sysfs_create_group(priv->boot_adsp_obj, priv->attr_group);
+	if (!ret) {
+		priv->sysfs_registered = true;
+		return 0;
+	}
+fail_probe:
+	adsp_loader_remove(pdev);
+	return ret;
 
 }
 

@@ -19,6 +19,8 @@ int cvp_read_platform_resources_from_dt(
 		struct msm_cvp_platform_resources *res);
 
 int cvp_read_context_bank_resources_from_dt(struct platform_device *pdev);
+int cvp_remove_context_bank(struct platform_device *pdev);
+int cvp_check_subdevices(struct msm_cvp_core *core);
 
 int cvp_read_bus_resources_from_dt(struct platform_device *pdev);
 int cvp_read_mem_cdsp_resources_from_dt(struct platform_device *pdev);

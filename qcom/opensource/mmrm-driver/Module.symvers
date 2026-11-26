@@ -1,6 +1,0 @@
-0xde9150a8	mmrm_client_check_scaling_supported	/home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/mmrm-driver/driver/msm-mmrm	EXPORT_SYMBOL	
-0xb94b7c13	mmrm_client_register	/home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/mmrm-driver/driver/msm-mmrm	EXPORT_SYMBOL	
-0x15e4a2d8	mmrm_client_deregister	/home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/mmrm-driver/driver/msm-mmrm	EXPORT_SYMBOL	
-0x41cc8a8d	mmrm_client_set_value	/home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/mmrm-driver/driver/msm-mmrm	EXPORT_SYMBOL	
-0xda28011b	mmrm_client_set_value_in_range	/home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/mmrm-driver/driver/msm-mmrm	EXPORT_SYMBOL	
-0xb6f77941	mmrm_client_get_value	/home/zrx/文档/kernel/android_kernel_xiaomi_liuqin-6.6/../android_kernel_xiaomi_sm8450-modules-6.6/qcom/opensource/mmrm-driver/driver/msm-mmrm	EXPORT_SYMBOL	

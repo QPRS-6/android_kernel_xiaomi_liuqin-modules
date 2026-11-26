@@ -57,6 +57,7 @@ static void swr_dev_release(struct device *dev)
 	list_del_init(&swr_dev->dev_list);
 	mutex_unlock(&master->mlock);
 	swr_master_put(swr_dev->master);
+	of_node_put(swr_dev->dev.of_node);
 	kfree(swr_dev);
 }
 
@@ -121,12 +122,12 @@ struct swr_device *swr_new_device(struct swr_master *master,
 	swr->dev.parent = &master->dev;
 	swr->dev.bus = &soundwire_type;
 	swr->dev.release = swr_dev_release;
-	swr->dev.of_node = info->of_node;
+	swr->dev.of_node = of_node_get(info->of_node);
 	mutex_lock(&master->mlock);
 	list_add_tail(&swr->dev_list, &master->devices);
 	mutex_unlock(&master->mlock);
 
-	dev_set_name(&swr->dev, "%s.%lx", swr->name, swr->addr);
+	dev_set_name(&swr->dev, "%s.%llx", swr->name, swr->addr);
 	result = device_register(&swr->dev);
 	if (result) {
 		dev_err(&master->dev, "device [%s] register failed err %d\n",
@@ -138,11 +139,10 @@ struct swr_device *swr_new_device(struct swr_master *master,
 	return swr;
 
 err_out:
-	dev_dbg(&master->dev, "Failed to register swr device %s at 0x%lx %d\n",
+	dev_dbg(&master->dev, "Failed to register swr device %s at 0x%llx %d\n",
 		swr->name, swr->addr, result);
-	swr_master_put(master);
-	list_del_init(&swr->dev_list);	
-	kfree(swr);
+	/* device_register initialized the device even on failure. */
+	put_device(&swr->dev);
 	return NULL;
 }
 EXPORT_SYMBOL(swr_new_device);
@@ -169,7 +169,7 @@ int of_register_swr_devices(struct swr_master *master)
 
 		dev_dbg(&master->dev, "of_swr:register %s\n", node->full_name);
 
-		if (of_modalias_node(node, info.name, sizeof(info.name)) < 0) {
+		if (of_alias_from_compatible(node, info.name, sizeof(info.name)) < 0) {
 			dev_err(&master->dev, "of_swr:modalias failure %s\n",
 				node->full_name);
 			continue;
@@ -180,12 +180,11 @@ int of_register_swr_devices(struct swr_master *master)
 			continue;
 		}
 		info.addr = addr;
-		info.of_node = of_node_get(node);
+		info.of_node = node;
 		swr = swr_new_device(master, &info);
 		if (!swr) {
 			dev_err(&master->dev, "of_swr: Register failed %s\n",
 				node->full_name);
-			of_node_put(node);
 			continue;
 		}
 	}
@@ -968,7 +967,7 @@ int swr_register_master(struct swr_master *master)
 
 	master->bus_num = id;
 	/* Can't register until driver model init */
-	if (WARN_ON(!soundwire_type.p)) {
+	if (WARN_ON(!bus_get_kset(&soundwire_type))) {
 		status = -EAGAIN;
 		goto done;
 	}
@@ -977,17 +976,22 @@ int swr_register_master(struct swr_master *master)
 	master->dev.bus = &soundwire_type;
 	master->dev.type = &swr_master_type;
 	mutex_init(&master->mlock);
-	status = device_register(&master->dev);
-	if (status < 0)
-		goto done;
-
 	INIT_LIST_HEAD(&master->devices);
+	status = device_register(&master->dev);
+	if (status < 0) {
+		put_device(&master->dev);
+		mutex_destroy(&master->mlock);
+		goto done;
+	}
+
 	pr_debug("%s: SWR master registered successfully %s\n",
 		__func__, dev_name(&master->dev));
 	return 0;
 
 done:
+	mutex_lock(&swr_lock);
 	idr_remove(&master_idr, master->bus_num);
+	mutex_unlock(&swr_lock);
 	return status;
 }
 EXPORT_SYMBOL(swr_register_master);
@@ -1127,11 +1131,14 @@ static int __init soundwire_init(void)
 	int retval;
 
 	retval = bus_register(&soundwire_type);
-	if (!retval)
-		retval = device_register(&soundwire_dev);
-
 	if (retval)
+		return retval;
+
+	retval = device_register(&soundwire_dev);
+	if (retval) {
+		put_device(&soundwire_dev);
 		bus_unregister(&soundwire_type);
+	}
 
 	return retval;
 }

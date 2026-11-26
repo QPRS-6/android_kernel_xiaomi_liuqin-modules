@@ -647,6 +647,16 @@ struct wm_coeff_ctl {
 	struct soc_bytes_ext bytes_ext;
 	unsigned int flags;
 	unsigned int type;
+	/* Copy the ID assigned by ALSA, not a kcontrol pointer. Coefficient
+	 * writes also run inside ALSA put callbacks holding controls_rwsem
+	 * for write; looking the notification target up there would recurse
+	 * into the same rwsem. Registration publishes this ID once per bind.
+	 */
+	struct snd_ctl_elem_id notify_id;
+	bool control_registered;
+	int control_error;
+	atomic_t notify_pending;
+	struct work_struct control_work;
 };
 
 static const char *wm_adsp_mem_region_name(unsigned int type)
@@ -1332,12 +1342,6 @@ static int wm_coeff_get_acked(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
-struct wmfw_ctl_work {
-	struct wm_adsp *dsp;
-	struct wm_coeff_ctl *ctl;
-	struct work_struct work;
-};
-
 static unsigned int wmfw_convert_flags(unsigned int in, unsigned int len)
 {
 	unsigned int out, rd, wr, vol;
@@ -1369,13 +1373,30 @@ static unsigned int wmfw_convert_flags(unsigned int in, unsigned int len)
 	return out;
 }
 
+static void wm_adsp_notify_ctl(struct wm_coeff_ctl *ctl)
+{
+	struct snd_ctl_elem_id id;
+
+	if (!smp_load_acquire(&ctl->control_registered) ||
+	    !atomic_xchg(&ctl->notify_pending, 0))
+		return;
+
+	id = ctl->notify_id;
+	snd_ctl_notify(ctl->dsp->component->card->snd_card,
+		       SNDRV_CTL_EVENT_MASK_VALUE, &id);
+}
+
 static int wmfw_add_ctl(struct wm_adsp *dsp, struct wm_coeff_ctl *ctl)
 {
 	struct snd_kcontrol_new *kcontrol;
+	struct snd_kcontrol *registered;
 	int ret;
 
 	if (!ctl || !ctl->name)
 		return -EINVAL;
+	if (!dsp->component || !dsp->component->card ||
+	    !dsp->component->card->snd_card)
+		return -ENODEV;
 
 	kcontrol = kzalloc(sizeof(*kcontrol), GFP_KERNEL);
 	if (!kcontrol)
@@ -1405,9 +1426,27 @@ static int wmfw_add_ctl(struct wm_adsp *dsp, struct wm_coeff_ctl *ctl)
 		break;
 	}
 
-	ret = snd_soc_add_component_controls(dsp->component, kcontrol, 1);
+	/* Use the same constructor/prefix/private data as the ASoC array
+	 * helper, retaining the real ALSA-assigned numid for notifications.
+	 * Component teardown drains this owned work before freeing the card.
+	 */
+	registered = snd_soc_cnew(kcontrol, dsp->component, ctl->name,
+				 dsp->component->name_prefix);
+	if (!registered) {
+		ret = -ENOMEM;
+		goto err_kcontrol;
+	}
+	ret = snd_ctl_add(dsp->component->card->snd_card, registered);
 	if (ret < 0)
 		goto err_kcontrol;
+	ctl->notify_id = registered->id;
+	WRITE_ONCE(ctl->control_error, 0);
+	smp_store_release(&ctl->control_registered, true);
+	/* Firmware writes may precede async ALSA control registration. Do
+	 * not wait for registration under the caller's controls/DAPM locks;
+	 * deliver their coalesced real-ID notification after publication.
+	 */
+	wm_adsp_notify_ctl(ctl);
 
 	kfree(kcontrol);
 
@@ -1486,16 +1525,22 @@ static void wm_adsp_signal_event_controls(struct wm_adsp *dsp,
 
 static void wm_adsp_ctl_work(struct work_struct *work)
 {
-	struct wmfw_ctl_work *ctl_work = container_of(work,
-						      struct wmfw_ctl_work,
-						      work);
+	struct wm_coeff_ctl *ctl = container_of(work, struct wm_coeff_ctl,
+					       control_work);
+	int ret;
 
-	wmfw_add_ctl(ctl_work->dsp, ctl_work->ctl);
-	kfree(ctl_work);
+	ret = wmfw_add_ctl(ctl->dsp, ctl);
+	WRITE_ONCE(ctl->control_error, ret);
+	if (ret)
+		adsp_err(ctl->dsp, "Failed to register control %s: %d\n",
+			 ctl->name, ret);
 }
 
 static void wm_adsp_free_ctl_blk(struct wm_coeff_ctl *ctl)
 {
+	cancel_work_sync(&ctl->control_work);
+	smp_store_release(&ctl->control_registered, false);
+	atomic_set(&ctl->notify_pending, 0);
 	kfree(ctl->cache);
 	kfree(ctl->name);
 	kfree(ctl->subname);
@@ -1509,7 +1554,6 @@ static int wm_adsp_create_control(struct wm_adsp *dsp,
 				  unsigned int flags, unsigned int type)
 {
 	struct wm_coeff_ctl *ctl;
-	struct wmfw_ctl_work *ctl_work;
 	char name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
 	const char *region_name;
 	const char *fw_txt;
@@ -1601,26 +1645,16 @@ static int wm_adsp_create_control(struct wm_adsp *dsp,
 		goto err_ctl_subname;
 	}
 
+	INIT_WORK(&ctl->control_work, wm_adsp_ctl_work);
+	atomic_set(&ctl->notify_pending, 0);
+
 	list_add(&ctl->list, &dsp->ctl_list);
 
-	if (flags & WMFW_CTL_FLAG_SYS)
-		return 0;
-
-	ctl_work = kzalloc(sizeof(*ctl_work), GFP_KERNEL);
-	if (!ctl_work) {
-		ret = -ENOMEM;
-		goto err_ctl_cache;
-	}
-
-	ctl_work->dsp = dsp;
-	ctl_work->ctl = ctl;
-	INIT_WORK(&ctl_work->work, wm_adsp_ctl_work);
-	schedule_work(&ctl_work->work);
+	if (!(flags & WMFW_CTL_FLAG_SYS))
+		schedule_work(&ctl->control_work);
 
 	return 0;
 
-err_ctl_cache:
-	kfree(ctl->cache);
 err_ctl_subname:
 	kfree(ctl->subname);
 err_ctl_name:
@@ -2261,16 +2295,20 @@ int wm_adsp_write_ctl(struct wm_adsp *dsp, const char *name, int type,
 		      unsigned int alg, void *buf, size_t len)
 {
 	struct wm_coeff_ctl *ctl;
-	struct snd_kcontrol *kcontrol;
-	char ctl_name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
 	int ret;
 
+	if (!dsp->component || !dsp->component->card ||
+	    !dsp->component->card->snd_card)
+		return -ENODEV;
 	ctl = wm_adsp_get_ctl(dsp, name, type, alg);
 	if (!ctl)
 		return -EINVAL;
 
 	if (len > ctl->len)
 		return -EINVAL;
+	ret = READ_ONCE(ctl->control_error);
+	if (!(ctl->flags & WMFW_CTL_FLAG_SYS) && ret < 0)
+		return ret;
 
 	ret = wm_coeff_write_ctrl(ctl, buf, len);
 	if (ret)
@@ -2279,21 +2317,12 @@ int wm_adsp_write_ctl(struct wm_adsp *dsp, const char *name, int type,
 	if (ctl->flags & WMFW_CTL_FLAG_SYS)
 		return 0;
 
-	if (dsp->component->name_prefix)
-		snprintf(ctl_name, SNDRV_CTL_ELEM_ID_NAME_MAXLEN, "%s %s",
-			 dsp->component->name_prefix, ctl->name);
-	else
-		snprintf(ctl_name, SNDRV_CTL_ELEM_ID_NAME_MAXLEN, "%s",
-			 ctl->name);
-
-	kcontrol = snd_soc_card_get_kcontrol(dsp->component->card, ctl_name);
-	if (!kcontrol) {
-		adsp_err(dsp, "Can't find kcontrol %s\n", ctl_name);
-		return -EINVAL;
-	}
-
-	snd_ctl_notify(dsp->component->card->snd_card,
-		       SNDRV_CTL_EVENT_MASK_VALUE, &kcontrol->id);
+	/* Publish before checking registration: a concurrent registration
+	 * either drains this bit or this caller observes the assigned ID.
+	 * No notification is lost and neither path reacquires controls_rwsem.
+	 */
+	atomic_xchg(&ctl->notify_pending, 1);
+	wm_adsp_notify_ctl(ctl);
 
 	return ret;
 }
@@ -2953,11 +2982,11 @@ static int wm_adsp_load_coeff(struct wm_adsp *dsp)
 
 		case WMFW_HALO_PM_PACKED:
 			burst_multiple += 8; /* plus the 8 below yields 20 */
-			/* fall through */
+			fallthrough;
 		case WMFW_HALO_XM_PACKED:
 		case WMFW_HALO_YM_PACKED:
 			burst_multiple += 8; /* yields 12 */
-			/* fall through */
+			fallthrough;
 		case WMFW_ADSP1_DM:
 		case WMFW_ADSP1_ZM:
 		case WMFW_ADSP2_XM:
@@ -3693,6 +3722,7 @@ static void wm_halo_stop_core(struct wm_adsp *dsp)
 int wm_adsp2_component_probe(struct wm_adsp *dsp, struct snd_soc_component *component)
 {
 	char preload[32];
+	struct wm_coeff_ctl *ctl;
 
 	if (!dsp->no_preloader) {
 		snprintf(preload, ARRAY_SIZE(preload), "%s Preload", dsp->name);
@@ -3702,13 +3732,35 @@ int wm_adsp2_component_probe(struct wm_adsp *dsp, struct snd_soc_component *comp
 	wm_adsp2_init_debugfs(dsp, component);
 
 	dsp->component = component;
+	/* A component may bind again to a new ALSA card. Never reuse an ID
+	 * assigned to the previous card; register cached firmware controls.
+	 */
+	list_for_each_entry(ctl, &dsp->ctl_list, list) {
+		if (!(ctl->flags & WMFW_CTL_FLAG_SYS) &&
+		    !smp_load_acquire(&ctl->control_registered)) {
+			WRITE_ONCE(ctl->control_error, 0);
+			schedule_work(&ctl->control_work);
+		}
+	}
 
 	return 0;
 }
 
 int wm_adsp2_component_remove(struct wm_adsp *dsp, struct snd_soc_component *component)
 {
+	struct wm_coeff_ctl *ctl;
+
+	/* Neither the DSP power mutex nor controls_rwsem may be held while
+	 * draining work that loads firmware or registers ALSA controls.
+	 */
+	cancel_work_sync(&dsp->boot_work);
+	list_for_each_entry(ctl, &dsp->ctl_list, list) {
+		cancel_work_sync(&ctl->control_work);
+		smp_store_release(&ctl->control_registered, false);
+		atomic_set(&ctl->notify_pending, 0);
+	}
 	wm_adsp2_cleanup_debugfs(dsp);
+	dsp->component = NULL;
 
 	return 0;
 }
@@ -3800,6 +3852,7 @@ void wm_adsp2_remove(struct wm_adsp *dsp)
 {
 	struct wm_coeff_ctl *ctl;
 
+	cancel_work_sync(&dsp->boot_work);
 	while (!list_empty(&dsp->ctl_list)) {
 		ctl = list_first_entry(&dsp->ctl_list, struct wm_coeff_ctl,
 					list);

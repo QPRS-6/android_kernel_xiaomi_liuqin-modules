@@ -25,12 +25,13 @@
 #include "sde_dbg.h"
 #include <drm/drm_mipi_dsi.h>
 
-/* debugfs_create_bool() returns void in this kernel */
+/* debugfs_create_bool() returns void in this kernel; return the non-NULL
+ * parent so IS_ERR_OR_NULL() checks keep treating creation as success. */
 static inline struct dentry *dsi_debugfs_create_bool(const char *name,
 		umode_t mode, struct dentry *parent, bool *value)
 {
 	debugfs_create_bool(name, mode, parent, value);
-	return NULL;
+	return parent;
 }
 
 
@@ -2121,6 +2122,17 @@ static int dsi_ctrl_dev_probe(struct platform_device *pdev)
 	if (!dsi_ctrl)
 		return -ENOMEM;
 
+	/*
+	 * Set the back-pointer before anything can fail. The clock/supply
+	 * cleanup paths (dsi_ctrl_clocks_deinit() and
+	 * dsi_ctrl_supplies_deinit()) dereference ctrl->pdev->dev. Leaving it
+	 * NULL until the end of probe made the clock-init failure path call
+	 * devm_clk_put() on &NULL->dev, which faulted in devres_lock at
+	 * 0x328 (platform_device.dev @ 0x10 + devres_lock @ 0x318) from
+	 * deferred_probe_work_func.
+	 */
+	dsi_ctrl->pdev = pdev;
+
 	dsi_ctrl->version = version;
 	dsi_ctrl->irq_info.irq_num = -1;
 	dsi_ctrl->irq_info.irq_stat_mask = 0x0;
@@ -2177,7 +2189,6 @@ static int dsi_ctrl_dev_probe(struct platform_device *pdev)
 	mutex_init(&dsi_ctrl->ctrl_lock);
 	dsi_ctrl->secure_mode = false;
 
-	dsi_ctrl->pdev = pdev;
 	platform_set_drvdata(pdev, dsi_ctrl);
 	DSI_CTRL_INFO(dsi_ctrl, "Probe successful\n");
 

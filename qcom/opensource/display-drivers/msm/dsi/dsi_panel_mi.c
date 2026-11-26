@@ -12,6 +12,7 @@
 #include <video/mipi_display.h>
 
 #include "dsi_panel.h"
+#include "dsi_backlight_liuqin.h"
 #include "dsi_panel_mi.h"
 #include "dsi_panel_mi_alpha.h"
 
@@ -112,37 +113,100 @@ static void dsi_panel_mi_parse_lhbm(struct dsi_panel *panel)
 			&mi->lhbm_alpha_or);
 }
 
-static void dsi_panel_mi_parse_esd(struct dsi_panel *panel)
+static int dsi_panel_mi_parse_esd_gpio(struct dsi_panel *panel,
+		const char *property, const char *label, int *gpio, int *irq,
+		u32 *irq_flags)
+{
+	struct dsi_parser_utils *utils = &panel->utils;
+	struct of_phandle_args spec;
+	u32 flags, trigger;
+	int pin, line, rc;
+
+	/* This Xiaomi legacy property carries IRQF_* (e.g. 0x2004), NOT GPIO
+	 * polarity/open-drain flags. Do not feed it to gpiod_get(), invent a
+	 * global GPIO number, or assume that a phandle is always one cell long.
+	 * Retain the provider's normal GPIO translation and map for the pin.
+	 */
+	rc = of_parse_phandle_with_args_map(utils->data, property, "gpio", 0,
+			&spec);
+	if (rc)
+		return rc;
+	if (spec.args_count != 2) {
+		of_node_put(spec.np);
+		return -EINVAL;
+	}
+	flags = spec.args[1];
+	of_node_put(spec.np);
+	trigger = flags & IRQF_TRIGGER_MASK;
+	if (flags & ~(IRQF_TRIGGER_MASK | IRQF_ONESHOT) ||
+	    (trigger != IRQF_TRIGGER_RISING && trigger != IRQF_TRIGGER_FALLING &&
+	     trigger != (IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING) &&
+	     trigger != IRQF_TRIGGER_HIGH && trigger != IRQF_TRIGGER_LOW))
+		return -EINVAL;
+
+	pin = of_get_named_gpio(utils->data, property, 0);
+	if (!gpio_is_valid(pin))
+		return pin < 0 ? pin : -EINVAL;
+	rc = gpio_request_one(pin, GPIOF_IN, label);
+	if (rc)
+		return rc;
+	line = gpio_to_irq(pin);
+	if (line <= 0) {
+		gpio_free(pin);
+		return line < 0 ? line : -EINVAL;
+	}
+	*gpio = pin;
+	*irq = line;
+	*irq_flags = flags;
+	return 0;
+}
+
+static int dsi_panel_mi_parse_esd(struct dsi_panel *panel)
 {
 	struct dsi_parser_utils *utils = &panel->utils;
 	struct dsi_panel_mi *mi = &panel->mi;
-	int gpio, rc;
-	u32 gpio_flags = 0;
+	int rc;
+	bool m81 = liuqin_backlight_supported(panel);
 
-	gpio = of_get_named_gpio((const struct device_node *)utils->data,
-			"mi,esd-err-irq-gpio", 0);
-	if (!gpio_is_valid(gpio))
-		return;
-
-	rc = devm_gpio_request_one(panel->parent, gpio, GPIOF_IN,
-			"esd_err_irq_gpio");
-	if (rc) {
-		DSI_ERR("[%s] failed to request esd gpio %d, rc=%d\n",
-				panel->name, gpio, rc);
-		return;
-	}
-
-	rc = gpio_to_irq(gpio);
-	if (rc < 0)
-		return;
-
-	mi->esd_irq = rc;
-	/* of_get_named_gpio_flags() is gone, read the flag cell directly */
-	of_property_read_u32_index(utils->data, "mi,esd-err-irq-gpio", 2,
-				  &gpio_flags);
-	mi->esd_irq_flags = gpio_flags;
+	mi->esd_gpio = -1;
+	mi->esd_gpio_second = -1;
 	mi->esd_ignore_in_doze = utils->read_bool(utils->data,
 			"mi,panel-ignore-esd-in-aod");
+	if (!of_find_property(utils->data, "mi,esd-err-irq-gpio", NULL))
+		return m81 ? -ENODEV : 0;
+	rc = dsi_panel_mi_parse_esd_gpio(panel, "mi,esd-err-irq-gpio",
+			"esd_err_irq_gpio", &mi->esd_gpio, &mi->esd_irq,
+			&mi->esd_irq_flags);
+	if (rc)
+		return rc;
+
+	/* Both M81 DDICs have error lines. A missing second line is not a
+	 * working dual-panel protection configuration. Other panels retain
+	 * their one-line binding; no M80 board logic or GPIO is transplanted.
+	 */
+	if (!m81)
+		return 0;
+	if (!of_find_property(utils->data, "mi,esd-err-irq-gpio-second", NULL)) {
+		rc = -ENODEV;
+		goto error;
+	}
+	rc = dsi_panel_mi_parse_esd_gpio(panel, "mi,esd-err-irq-gpio-second",
+			"esd_err_irq_gpio_second", &mi->esd_gpio_second,
+			&mi->esd_irq_second, &mi->esd_irq_flags_second);
+	if (rc)
+		goto error;
+	if (mi->esd_irq == mi->esd_irq_second) {
+		rc = -EINVAL;
+		goto error;
+	}
+	return 0;
+error:
+	if (gpio_is_valid(mi->esd_gpio_second))
+		gpio_free(mi->esd_gpio_second);
+	gpio_free(mi->esd_gpio);
+	mi->esd_gpio = mi->esd_gpio_second = -1;
+	mi->esd_irq = mi->esd_irq_second = 0;
+	return rc;
 }
 
 static void dsi_panel_mi_update_gamma(struct dsi_panel *panel);
@@ -173,6 +237,14 @@ static void dsi_panel_mi_queue_dimming(struct dsi_panel *panel)
 			msecs_to_jiffies(mi->dimming_delay_ms));
 }
 
+void dsi_panel_mi_external_backlight_done(struct dsi_panel *panel, u32 level)
+{
+	if (level && !panel->mi.bl_on)
+		dsi_panel_mi_queue_dimming(panel);
+	panel->mi.bl_on = !!level;
+	panel->mi.last_bl_lvl = level;
+}
+
 static void dsi_panel_mi_parse_vdc(struct dsi_panel *panel)
 {
 	struct dsi_parser_utils *utils = &panel->utils;
@@ -199,10 +271,11 @@ static void dsi_panel_mi_parse_vdc(struct dsi_panel *panel)
 	mi->vdc_update_count = count;
 }
 
-void dsi_panel_mi_parse(struct dsi_panel *panel)
+int dsi_panel_mi_parse(struct dsi_panel *panel)
 {
 	struct dsi_parser_utils *utils = &panel->utils;
 	struct dsi_panel_mi *mi = &panel->mi;
+	int rc;
 
 	mi->hbm_reg53 = utils->read_bool(utils->data, "mi,hbm-reg53-enabled");
 	mi->doze_nolp = utils->read_bool(utils->data,
@@ -232,11 +305,16 @@ void dsi_panel_mi_parse(struct dsi_panel *panel)
 	utils->read_u32(utils->data, "mi,panel-on-dimming-delay",
 			&mi->dimming_delay_ms);
 	INIT_DELAYED_WORK(&mi->dimming_work, dsi_panel_mi_dimming_work);
+	mi->initialized = true;
 	utils->read_u32_array(utils->data, "mi,doze-fallback-dbv",
 			mi->doze_fallback_dbv, ARRAY_SIZE(mi->doze_fallback_dbv));
 
 	dsi_panel_mi_parse_lhbm(panel);
-	dsi_panel_mi_parse_esd(panel);
+	rc = dsi_panel_mi_parse_esd(panel);
+	if (rc) {
+		DSI_ERR("[%s] ESD error-line binding failed: %d\n", panel->name, rc);
+		return rc;
+	}
 	dsi_panel_mi_parse_vdc(panel);
 
 	mi->underflow_black = utils->read_bool(utils->data,
@@ -247,6 +325,7 @@ void dsi_panel_mi_parse(struct dsi_panel *panel)
 	    utils->read_u32_array(utils->data, "mi,dfps-vfp", mi->dfps_vfp,
 			mi->dfps_vfp_count))
 		mi->dfps_vfp_count = 0;
+	return 0;
 }
 
 void dsi_panel_mi_parse_cmd_update(struct dsi_panel_cmd_set *set,
@@ -420,6 +499,7 @@ void dsi_panel_mi_reset_state(struct dsi_panel *panel)
 	panel->mi.gamma_updated = false;
 	panel->mi.gamma_pending = false;
 	panel->mi.bl_on = false;
+	panel->mi.pen_fps = 0;
 	if (panel->cur_mode)
 		panel->mi.last_fps = panel->cur_mode->timing.refresh_rate;
 }
@@ -676,22 +756,131 @@ int dsi_panel_mi_set_lhbm(struct dsi_panel *panel, u32 nits)
 	return 0;
 }
 
-void dsi_panel_mi_esd_irq_ctrl(struct dsi_panel *panel, bool enable)
+static int dsi_panel_mi_esd_ctrl_one(int irq, bool registered, bool enable,
+		bool *enabled, bool *wake_enabled)
 {
-	struct dsi_panel_mi *mi = &panel->mi;
+	int rc = 0;
 
-	if (!mi->esd_irq || mi->esd_irq_enabled == enable)
-		return;
+	if (!registered)
+		return 0;
 
 	if (enable) {
-		enable_irq_wake(mi->esd_irq);
-		enable_irq(mi->esd_irq);
+		if (*enabled)
+			return 0;
+		if (!*wake_enabled) {
+			rc = enable_irq_wake(irq);
+			if (rc)
+				return rc;
+			*wake_enabled = true;
+		}
+		enable_irq(irq);
+		*enabled = true;
 	} else {
-		disable_irq_wake(mi->esd_irq);
-		disable_irq_nosync(mi->esd_irq);
+		/* Never synchronize while holding the mutex used by the handler. */
+		if (*enabled) {
+			disable_irq_nosync(irq);
+			*enabled = false;
+		}
+		if (*wake_enabled) {
+			rc = disable_irq_wake(irq);
+			if (!rc)
+				*wake_enabled = false;
+		}
 	}
+	return rc;
+}
 
-	mi->esd_irq_enabled = enable;
+int dsi_panel_mi_esd_irq_ctrl(struct dsi_panel *panel, bool enable)
+{
+	struct dsi_panel_mi *mi = &panel->mi;
+	int rc, second, cleanup;
+
+	lockdep_assert_held(&panel->panel_lock);
+	if (!mi->esd_irq_registered && !mi->esd_irq_second_registered)
+		return 0;
+	if (enable && (mi->esd_teardown || !panel->panel_initialized ||
+			atomic_read(&panel->esd_recovery_pending)))
+		return -EHOSTDOWN;
+	rc = dsi_panel_mi_esd_ctrl_one(mi->esd_irq, mi->esd_irq_registered,
+			enable, &mi->esd_irq_enabled, &mi->esd_irq_wake_enabled);
+	if (rc && enable)
+		return rc;
+	second = dsi_panel_mi_esd_ctrl_one(mi->esd_irq_second,
+			mi->esd_irq_second_registered, enable,
+			&mi->esd_irq_second_enabled, &mi->esd_irq_second_wake_enabled);
+	if (second && enable) {
+		cleanup = dsi_panel_mi_esd_ctrl_one(mi->esd_irq,
+				mi->esd_irq_registered, false,
+				&mi->esd_irq_enabled, &mi->esd_irq_wake_enabled);
+		if (cleanup)
+			DSI_ERR("[%s] ESD wake rollback failed: %d\n", panel->name, cleanup);
+	}
+	return rc ? rc : second;
+}
+
+void dsi_panel_mi_esd_irq_release(struct dsi_panel *panel)
+{
+	struct dsi_panel_mi *mi = &panel->mi;
+	int rc;
+
+	mutex_lock(&panel->panel_lock);
+	mi->esd_teardown = true;
+	rc = dsi_panel_mi_esd_irq_ctrl(panel, false);
+	mutex_unlock(&panel->panel_lock);
+	if (rc)
+		DSI_ERR("[%s] ESD wake release failed: %d\n", panel->name, rc);
+	/* free_irq drains the thread, outside panel_lock and before either
+	 * connector data or its GPIOs are freed. Never leave parent-dev devres
+	 * IRQ actions pointing at a destroyed connector.
+	 */
+	if (mi->esd_irq_second_registered) {
+		devm_free_irq(mi->esd_irq_dev, mi->esd_irq_second, mi->esd_irq_data);
+		mi->esd_irq_second_registered = false;
+	}
+	if (mi->esd_irq_registered) {
+		devm_free_irq(mi->esd_irq_dev, mi->esd_irq, mi->esd_irq_data);
+		mi->esd_irq_registered = false;
+	}
+	mi->esd_irq_dev = NULL;
+	mi->esd_irq_data = NULL;
+}
+
+int dsi_panel_mi_match_fps_pen(struct dsi_panel *panel,
+		const struct dsi_display_mode *mode)
+{
+	enum dsi_cmd_set_type type;
+	int rc;
+
+	if (!liuqin_backlight_supported(panel))
+		return 0;
+	lockdep_assert_held(&panel->panel_lock);
+	if (!panel->panel_initialized)
+		return -EHOSTDOWN;
+	if (!mode || !panel->cur_mode || !panel->cur_mode->priv_info ||
+	    panel->panel_mode != DSI_OP_VIDEO_MODE)
+		return -EINVAL;
+
+	/* Original M81 DDIC scan/pen timing, recovered from the shipped
+	 * match_fps_pen_setting and command-pointer relocations. At 50Hz M81
+	 * uses the 48Hz command (M80 uses its separate 50Hz command). These
+	 * panel writes do not alter the frozen touch module or certify touch.
+	 */
+	switch (mode->timing.refresh_rate) {
+	case 144: type = DSI_CMD_SET_MI_PEN_144; break;
+	case 120: type = DSI_CMD_SET_MI_PEN_120; break;
+	case 90: type = DSI_CMD_SET_MI_PEN_90; break;
+	case 60: type = DSI_CMD_SET_MI_PEN_60; break;
+	case 50:
+	case 48: type = DSI_CMD_SET_MI_PEN_48; break;
+	case 30: type = DSI_CMD_SET_MI_PEN_30; break;
+	default: return -EINVAL;
+	}
+	if (!panel->cur_mode->priv_info->cmd_sets[type].count)
+		return -ENODATA;
+	rc = dsi_panel_tx_cmd_set(panel, type);
+	if (!rc)
+		panel->mi.pen_fps = mode->timing.refresh_rate;
+	return rc;
 }
 
 enum dsi_cmd_set_type dsi_panel_mi_timing_switch_type(struct dsi_panel *panel)
@@ -761,7 +950,17 @@ void dsi_panel_mi_read_batch(struct dsi_panel *panel)
 
 void dsi_panel_mi_deinit(struct dsi_panel *panel)
 {
+	if (!panel->mi.initialized)
+		return;
+	dsi_panel_mi_esd_irq_release(panel);
 	cancel_delayed_work_sync(&panel->mi.dimming_work);
+	if (gpio_is_valid(panel->mi.esd_gpio_second))
+		gpio_free(panel->mi.esd_gpio_second);
+	if (gpio_is_valid(panel->mi.esd_gpio))
+		gpio_free(panel->mi.esd_gpio);
+	panel->mi.esd_gpio = panel->mi.esd_gpio_second = -1;
+	panel->mi.esd_irq = panel->mi.esd_irq_second = 0;
+	panel->mi.initialized = false;
 }
 
 /* Called before sending the panel on commands */
@@ -843,4 +1042,70 @@ void dsi_panel_mi_override_dfps_vfp(struct dsi_panel *panel,
 	for (i = 0; i < mi->dfps_vfp_count; i += 2)
 		if (mode->timing.refresh_rate == mi->dfps_vfp[i])
 			mode->timing.v_front_porch = mi->dfps_vfp[i + 1];
+}
+
+int dsi_panel_mi_get_dfps_timing(struct dsi_panel *panel,
+		struct dsi_display_mode *mode)
+{
+	struct dsi_parser_utils *utils;
+	u64 panel_id;
+	u32 hfp, vfp;
+
+	if (!panel || !mode)
+		return -EINVAL;
+
+	utils = &panel->utils;
+	if (utils->read_u64(utils->data, "mi,panel-id", &panel_id) ||
+	    (panel_id != 0x004d383150420200ULL &&
+	     panel_id != 0x004d383150360200ULL))
+		return -ENOENT;
+
+	/* These are full-display porches for the dual-DSI DSC M81 LCD. */
+	if (panel->panel_mode != DSI_OP_VIDEO_MODE ||
+	    !(mode->panel_mode_caps & DSI_OP_VIDEO_MODE) ||
+	    mode->timing.h_active != 1800 || mode->timing.v_active != 2880 ||
+	    !mode->timing.dsc_enabled)
+		return -EINVAL;
+
+	/*
+	 * Restore the M81 branch of the shipped 5.10 msm_drm driver. A VFP-only
+	 * calculation from the 120Hz base produces a negative porch at 144Hz.
+	 * M81 changes HFP as well; do not substitute the adjacent M80 table or
+	 * change clocks/PHY timings to make the generic calculation succeed.
+	 */
+	switch (mode->timing.refresh_rate) {
+	case 30:
+		hfp = 498;
+		vfp = 6270;
+		break;
+	case 48:
+		hfp = 498;
+		vfp = 2758;
+		break;
+	case 50:
+		hfp = 498;
+		vfp = 2524;
+		break;
+	case 60:
+		hfp = 200;
+		vfp = 3148;
+		break;
+	case 90:
+		hfp = 500;
+		vfp = 26;
+		break;
+	case 120:
+		/* The original M81 branch retains the base timing at 120Hz. */
+		return 0;
+	case 144:
+		hfp = 52;
+		vfp = 26;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	mode->timing.h_front_porch = hfp;
+	mode->timing.v_front_porch = vfp;
+	return 0;
 }

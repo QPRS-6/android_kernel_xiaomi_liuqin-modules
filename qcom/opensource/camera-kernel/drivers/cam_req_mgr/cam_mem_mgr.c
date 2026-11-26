@@ -11,6 +11,7 @@
 #include <linux/dma-buf.h>
 #include <linux/version.h>
 #include <linux/debugfs.h>
+#include <linux/file.h>
 #if IS_REACHABLE(CONFIG_DMABUF_HEAPS)
 #include <linux/mem-buf.h>
 #include <soc/qcom/secure_buffer.h>
@@ -111,10 +112,16 @@ static int cam_mem_util_get_dma_dir(uint32_t flags)
 	return rc;
 }
 
-static int cam_mem_util_map_cpu_va(struct dma_buf *dmabuf, uintptr_t *vaddr, size_t *len)
+static int cam_mem_util_map_cpu_va(struct dma_buf *dmabuf,
+	struct iosys_map *mapping, uintptr_t *vaddr, size_t *len)
 {
 	int rc = 0;
 
+	if (!dmabuf || !mapping || !vaddr || !len)
+		return -EINVAL;
+	*vaddr = 0;
+	*len = 0;
+	iosys_map_clear(mapping);
 	/*
 	 * dma_buf_begin_cpu_access() and dma_buf_end_cpu_access()
 	 * need to be called in pair to avoid stability issue.
@@ -125,11 +132,16 @@ static int cam_mem_util_map_cpu_va(struct dma_buf *dmabuf, uintptr_t *vaddr, siz
 		return rc;
 	}
 
-	rc = cam_compat_util_get_dmabuf_va(dmabuf, vaddr);
+	rc = cam_compat_util_get_dmabuf_va(dmabuf, mapping, vaddr);
 	if (rc) {
+		int cleanup;
+
 		CAM_ERR(CAM_MEM, "kernel vmap failed: rc = %d", rc);
 		*len = 0;
-		dma_buf_end_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
+		cleanup = dma_buf_end_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
+
+		if (cleanup)
+			CAM_ERR(CAM_MEM, "CPU map unwind failed: %d", cleanup);
 	}
 	else {
 		*len = dmabuf->size;
@@ -140,16 +152,14 @@ static int cam_mem_util_map_cpu_va(struct dma_buf *dmabuf, uintptr_t *vaddr, siz
 }
 
 static int cam_mem_util_unmap_cpu_va(struct dma_buf *dmabuf,
-	uint64_t vaddr)
+	struct iosys_map *mapping)
 {
 	int rc = 0;
 
-	if (!dmabuf || !vaddr) {
-		CAM_ERR(CAM_MEM, "Invalid input args %pK %llX", dmabuf, vaddr);
+	if (!dmabuf || !mapping || iosys_map_is_null(mapping)) {
+		CAM_ERR(CAM_MEM, "Invalid CPU mapping for %pK", dmabuf);
 		return -EINVAL;
 	}
-
-	cam_compat_util_put_dmabuf_va(dmabuf, (void *)vaddr);
 
 	/*
 	 * dma_buf_begin_cpu_access() and
@@ -157,6 +167,8 @@ static int cam_mem_util_unmap_cpu_va(struct dma_buf *dmabuf,
 	 * to avoid stability issue.
 	 */
 	rc = dma_buf_end_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
+	/* Release exactly the acquired map even if CPU-end reports an error. */
+	cam_compat_util_put_dmabuf_va(dmabuf, mapping);
 	if (rc) {
 		CAM_ERR(CAM_MEM, "Failed in end cpu access, dmabuf=%pK",
 			dmabuf);
@@ -262,6 +274,7 @@ static int32_t cam_mem_get_slot(void)
 	tbl.bufq[idx].active = true;
 	_SPIN_UNLOCK_PROCESS_TO_BH(&tbl.bufq[idx].idx_lock);
 	tbl.bufq[idx].release_deferred = false;
+	iosys_map_clear(&tbl.bufq[idx].cpu_map);
 	CAM_GET_TIMESTAMP((tbl.bufq[idx].timestamp));
 	mutex_unlock(&tbl.bufq[idx].q_lock);
 
@@ -493,7 +506,15 @@ EXPORT_SYMBOL(cam_mem_mgr_cache_ops);
 
 static void cam_mem_mgr_put_dma_heaps(void)
 {
-	CAM_DBG(CAM_MEM, "Releasing DMA Buf heaps usage");
+	struct dma_heap **heaps[] = { &tbl.system_heap, &tbl.system_uncached_heap,
+		&tbl.camera_heap, &tbl.camera_uncached_heap, &tbl.secure_display_heap };
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(heaps); i++) {
+		if (!IS_ERR_OR_NULL(*heaps[i]))
+			dma_heap_put(*heaps[i]);
+		*heaps[i] = NULL;
+	}
 }
 
 static int cam_mem_mgr_get_dma_heaps(void)
@@ -508,7 +529,7 @@ static int cam_mem_mgr_get_dma_heaps(void)
 
 	tbl.system_heap = dma_heap_find("qcom,system");
 	if (IS_ERR_OR_NULL(tbl.system_heap)) {
-		rc = PTR_ERR(tbl.system_heap);
+		rc = tbl.system_heap ? PTR_ERR(tbl.system_heap) : -ENODEV;
 		CAM_ERR(CAM_MEM, "qcom system heap not found, rc=%d", rc);
 		tbl.system_heap = NULL;
 		goto put_heaps;
@@ -524,7 +545,7 @@ static int cam_mem_mgr_get_dma_heaps(void)
 			tbl.system_uncached_heap = NULL;
 		} else {
 			/* fatal, must need uncached heaps */
-			rc = PTR_ERR(tbl.system_uncached_heap);
+			rc = tbl.system_uncached_heap ? PTR_ERR(tbl.system_uncached_heap) : -ENODEV;
 			CAM_ERR(CAM_MEM,
 				"qcom system-uncached heap not found, rc=%d",
 				rc);
@@ -535,7 +556,7 @@ static int cam_mem_mgr_get_dma_heaps(void)
 
 	tbl.secure_display_heap = dma_heap_find("qcom,display");
 	if (IS_ERR_OR_NULL(tbl.secure_display_heap)) {
-		rc = PTR_ERR(tbl.secure_display_heap);
+		rc = tbl.secure_display_heap ? PTR_ERR(tbl.secure_display_heap) : -ENODEV;
 		CAM_ERR(CAM_MEM, "qcom,display heap not found, rc=%d",
 			rc);
 		tbl.secure_display_heap = NULL;
@@ -712,6 +733,7 @@ static int cam_mem_util_get_dma_buf(size_t len,
 	return rc;
 end:
 	dma_buf_put(*buf);
+	*buf = NULL;
 	return rc;
 }
 #else
@@ -787,17 +809,11 @@ static int cam_mem_util_buffer_alloc(size_t len, uint32_t flags,
 		return rc;
 	}
 
-	/*
-	 * increment the ref count so that ref count becomes 2 here
-	 * when we close fd, refcount becomes 1 and when we do
-	 * dmap_put_buf, ref count becomes 0 and memory will be freed.
-	 */
-	get_dma_buf(*dmabuf);
-
-	*fd = dma_buf_fd(*dmabuf, O_CLOEXEC);
+	/* Reserve only; install the FD after all actual mappings have succeeded. */
+	*fd = get_unused_fd_flags(O_CLOEXEC);
 	if (*fd < 0) {
 		CAM_ERR(CAM_MEM, "get fd fail, *fd=%d", *fd);
-		rc = -EINVAL;
+		rc = *fd;
 		goto put_buf;
 	}
 
@@ -808,6 +824,7 @@ static int cam_mem_util_buffer_alloc(size_t len, uint32_t flags,
 
 put_buf:
 	dma_buf_put(*dmabuf);
+	*dmabuf = NULL;
 	return rc;
 }
 
@@ -864,6 +881,9 @@ static int cam_mem_util_check_map_flags(struct cam_mem_mgr_map_cmd *cmd)
 
 	return 0;
 }
+
+static int cam_mem_util_unmap_hw_va(int32_t idx,
+	enum cam_smmu_region_id region, enum cam_smmu_mapping_client client);
 
 static int cam_mem_util_map_hw_va(uint32_t flags,
 	int32_t *mmu_hdls,
@@ -936,6 +956,8 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd *cmd)
 	uintptr_t kvaddr = 0;
 	size_t klen;
 	unsigned long i_ino = 0;
+	bool hw_mapped = false;
+	enum cam_smmu_region_id region = CAM_SMMU_REGION_IO;
 
 	if (!atomic_read(&cam_mem_mgr_state)) {
 		CAM_ERR(CAM_MEM, "failed. mem_mgr not initialized");
@@ -990,8 +1012,6 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd *cmd)
 		(cmd->flags & CAM_MEM_FLAG_HW_SHARED_ACCESS) ||
 		(cmd->flags & CAM_MEM_FLAG_PROTECTED_MODE)) {
 
-		enum cam_smmu_region_id region;
-
 		if (cmd->flags & CAM_MEM_FLAG_HW_READ_WRITE)
 			region = CAM_SMMU_REGION_IO;
 
@@ -1024,20 +1044,25 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd *cmd)
 			}
 			goto map_hw_fail;
 		}
+		hw_mapped = true;
 	}
 
 	mutex_lock(&tbl.bufq[idx].q_lock);
 	tbl.bufq[idx].fd = fd;
 	tbl.bufq[idx].i_ino = i_ino;
-	tbl.bufq[idx].dma_buf = NULL;
+	tbl.bufq[idx].dma_buf = dmabuf;
 	tbl.bufq[idx].flags = cmd->flags;
+	tbl.bufq[idx].num_hdl = cmd->num_hdl;
+	memcpy(tbl.bufq[idx].hdls, cmd->mmu_hdls,
+		sizeof(int32_t) * cmd->num_hdl);
 	tbl.bufq[idx].buf_handle = GET_MEM_HANDLE(idx, fd);
 	tbl.bufq[idx].is_internal = true;
 	if (cmd->flags & CAM_MEM_FLAG_PROTECTED_MODE)
 		CAM_MEM_MGR_SET_SECURE_HDL(tbl.bufq[idx].buf_handle, true);
 
 	if (cmd->flags & CAM_MEM_FLAG_KMD_ACCESS) {
-		rc = cam_mem_util_map_cpu_va(dmabuf, &kvaddr, &klen);
+		rc = cam_mem_util_map_cpu_va(dmabuf, &tbl.bufq[idx].cpu_map,
+			&kvaddr, &klen);
 		if (rc) {
 			CAM_ERR(CAM_MEM, "dmabuf: %pK mapping failed: %d",
 				dmabuf, rc);
@@ -1064,6 +1089,9 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd *cmd)
 	kref_init(&tbl.bufq[idx].urefcount);
 
 	tbl.bufq[idx].smmu_mapping_client = CAM_SMMU_MAPPING_USER;
+	/* The installed FD and camera queue own independent real references. */
+	get_dma_buf(dmabuf);
+	fd_install(fd, dmabuf->file);
 	mutex_unlock(&tbl.bufq[idx].q_lock);
 
 	cmd->out.buf_handle = tbl.bufq[idx].buf_handle;
@@ -1078,10 +1106,17 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd *cmd)
 	return rc;
 
 map_kernel_fail:
+	if (hw_mapped) {
+		int cleanup = cam_mem_util_unmap_hw_va(idx, region, CAM_SMMU_MAPPING_USER);
+
+		if (cleanup)
+			CAM_ERR(CAM_MEM, "Failed allocation hardware-map unwind: %d", cleanup);
+	}
 	mutex_unlock(&tbl.bufq[idx].q_lock);
 map_hw_fail:
 	cam_mem_put_slot(idx);
 slot_fail:
+	put_unused_fd(fd);
 	dma_buf_put(dmabuf);
 	return rc;
 }
@@ -1296,25 +1331,32 @@ unmap_end:
 	return rc;
 }
 
-static void cam_mem_mgr_unmap_active_buf(int idx)
+static int cam_mem_mgr_unmap_active_buf(int idx)
 {
 	enum cam_smmu_region_id region = CAM_SMMU_REGION_SHARED;
+	int rc = 0, cleanup;
 
 	if (tbl.bufq[idx].flags & CAM_MEM_FLAG_HW_SHARED_ACCESS)
 		region = CAM_SMMU_REGION_SHARED;
 	else if (tbl.bufq[idx].flags & CAM_MEM_FLAG_HW_READ_WRITE)
 		region = CAM_SMMU_REGION_IO;
 
-	cam_mem_util_unmap_hw_va(idx, region, CAM_SMMU_MAPPING_USER);
+	if (tbl.bufq[idx].num_hdl)
+		rc = cam_mem_util_unmap_hw_va(idx, region,
+			tbl.bufq[idx].smmu_mapping_client);
 
-	if (tbl.bufq[idx].flags & CAM_MEM_FLAG_KMD_ACCESS)
-		cam_mem_util_unmap_cpu_va(tbl.bufq[idx].dma_buf,
-			tbl.bufq[idx].kmdvaddr);
+	if (iosys_map_is_set(&tbl.bufq[idx].cpu_map)) {
+		cleanup = cam_mem_util_unmap_cpu_va(tbl.bufq[idx].dma_buf,
+			&tbl.bufq[idx].cpu_map);
+		if (!rc)
+			rc = cleanup;
+	}
+	return rc;
 }
 
 static int cam_mem_mgr_cleanup_table(void)
 {
-	int i;
+	int i, rc, first = 0;
 
 	for (i = 1; i < CAM_MEM_BUFQ_MAX; i++) {
 		mutex_lock(&tbl.bufq[i].q_lock);
@@ -1331,7 +1373,9 @@ static int cam_mem_mgr_cleanup_table(void)
 			"Active buffer at idx=%d, possible leak needs unmapping",
 			i);
 			_SPIN_UNLOCK_PROCESS_TO_BH(&tbl.bufq[i].idx_lock);
-			cam_mem_mgr_unmap_active_buf(i);
+			rc = cam_mem_mgr_unmap_active_buf(i);
+			if (rc && !first)
+				first = rc;
 		}
 
 		if (tbl.bufq[i].dma_buf) {
@@ -1363,13 +1407,17 @@ static int cam_mem_mgr_cleanup_table(void)
 	set_bit(0, tbl.bitmap);
 	mutex_unlock(&tbl.m_lock);
 
-	return 0;
+	return first;
 }
 
 void cam_mem_mgr_deinit(void)
 {
+	int rc;
+
 	atomic_set(&cam_mem_mgr_state, CAM_MEM_MGR_UNINITIALIZED);
-	cam_mem_mgr_cleanup_table();
+	rc = cam_mem_mgr_cleanup_table();
+	if (rc)
+		CAM_ERR(CAM_MEM, "Memory manager cleanup failed: %d", rc);
 	debugfs_remove_recursive(tbl.dentry);
 	mutex_lock(&tbl.m_lock);
 	bitmap_zero(tbl.bitmap, tbl.bits);
@@ -1378,6 +1426,9 @@ void cam_mem_mgr_deinit(void)
 	tbl.dbg_buf_idx = -1;
 	mutex_unlock(&tbl.m_lock);
 	mutex_destroy(&tbl.m_lock);
+#if IS_REACHABLE(CONFIG_DMABUF_HEAPS)
+	cam_mem_mgr_put_dma_heaps();
+#endif
 }
 
 static void cam_mem_util_unmap_dummy(struct kref *kref)
@@ -1418,7 +1469,7 @@ static void cam_mem_util_unmap(int32_t idx)
 	if (tbl.bufq[idx].flags & CAM_MEM_FLAG_KMD_ACCESS) {
 		if (tbl.bufq[idx].dma_buf && tbl.bufq[idx].kmdvaddr) {
 			rc = cam_mem_util_unmap_cpu_va(tbl.bufq[idx].dma_buf,
-				tbl.bufq[idx].kmdvaddr);
+				&tbl.bufq[idx].cpu_map);
 			if (rc)
 				CAM_ERR(CAM_MEM,
 					"Failed, dmabuf=%pK, kmdvaddr=%pK",
@@ -1695,6 +1746,7 @@ int cam_mem_mgr_request_mem(struct cam_mem_mgr_request_desc *inp,
 	int ion_fd = -1;
 	int rc = 0;
 	uintptr_t kvaddr;
+	struct iosys_map cpu_map = { };
 	dma_addr_t iova = 0;
 	size_t request_len = 0;
 	uint32_t mem_handle;
@@ -1739,7 +1791,7 @@ int cam_mem_mgr_request_mem(struct cam_mem_mgr_request_desc *inp,
 	 * update flags so that we do unmap properly
 	 */
 	inp->flags |= CAM_MEM_FLAG_KMD_ACCESS;
-	rc = cam_mem_util_map_cpu_va(buf, &kvaddr, &request_len);
+	rc = cam_mem_util_map_cpu_va(buf, &cpu_map, &kvaddr, &request_len);
 	if (rc) {
 		CAM_ERR(CAM_MEM, "Failed to get kernel vaddr");
 		goto map_fail;
@@ -1792,6 +1844,7 @@ int cam_mem_mgr_request_mem(struct cam_mem_mgr_request_desc *inp,
 	tbl.bufq[idx].buf_handle = mem_handle;
 	_SPIN_UNLOCK_PROCESS_TO_BH(&tbl.bufq[idx].idx_lock);
 	tbl.bufq[idx].kmdvaddr = kvaddr;
+	tbl.bufq[idx].cpu_map = cpu_map;
 
 	tbl.bufq[idx].vaddr = iova;
 
@@ -1819,7 +1872,7 @@ slot_fail:
 	cam_smmu_unmap_kernel_iova(inp->smmu_hdl,
 		buf, region);
 smmu_fail:
-	cam_mem_util_unmap_cpu_va(buf, kvaddr);
+	cam_mem_util_unmap_cpu_va(buf, &cpu_map);
 map_fail:
 	dma_buf_put(buf);
 ion_fail:
@@ -1851,7 +1904,7 @@ int cam_mem_mgr_release_mem(struct cam_mem_mgr_memory_desc *inp)
 	if (!tbl.bufq[idx].active) {
 		if (tbl.bufq[idx].vaddr == 0) {
 			CAM_ERR(CAM_MEM, "buffer is released already");
-			return 0;
+			goto end;
 		}
 		CAM_ERR(CAM_MEM, "Released buffer state should be active");
 		rc = -EINVAL;
@@ -1893,6 +1946,7 @@ int cam_mem_mgr_reserve_memory_region(struct cam_mem_mgr_request_desc *inp,
 	int32_t smmu_hdl = 0;
 	int32_t num_hdl = 0;
 	uintptr_t kvaddr = 0;
+	struct iosys_map cpu_map = { };
 	unsigned long i_ino = 0;
 
 	if (!atomic_read(&cam_mem_mgr_state)) {
@@ -1929,7 +1983,7 @@ int cam_mem_mgr_reserve_memory_region(struct cam_mem_mgr_request_desc *inp,
 	}
 
 	if (inp->flags & CAM_MEM_FLAG_KMD_ACCESS) {
-		rc = cam_mem_util_map_cpu_va(buf, &kvaddr, &request_len);
+		rc = cam_mem_util_map_cpu_va(buf, &cpu_map, &kvaddr, &request_len);
 		if (rc) {
 			CAM_ERR(CAM_MEM, "Failed to get kernel vaddr");
 			goto kmap_fail;
@@ -1965,6 +2019,7 @@ int cam_mem_mgr_reserve_memory_region(struct cam_mem_mgr_request_desc *inp,
 	tbl.bufq[idx].buf_handle = mem_handle;
 	_SPIN_UNLOCK_PROCESS_TO_BH(&tbl.bufq[idx].idx_lock);
 	tbl.bufq[idx].kmdvaddr = kvaddr;
+	tbl.bufq[idx].cpu_map = cpu_map;
 
 	tbl.bufq[idx].vaddr = iova;
 
@@ -1989,8 +2044,8 @@ int cam_mem_mgr_reserve_memory_region(struct cam_mem_mgr_request_desc *inp,
 slot_fail:
 	cam_smmu_release_buf_region(region, smmu_hdl);
 smmu_fail:
-	if (region == CAM_SMMU_REGION_FWUNCACHED)
-		cam_mem_util_unmap_cpu_va(buf, kvaddr);
+	if (iosys_map_is_set(&cpu_map))
+		cam_mem_util_unmap_cpu_va(buf, &cpu_map);
 kmap_fail:
 	dma_buf_put(buf);
 ion_fail:

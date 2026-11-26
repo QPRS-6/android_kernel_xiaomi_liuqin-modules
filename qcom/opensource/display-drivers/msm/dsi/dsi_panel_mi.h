@@ -16,6 +16,7 @@ struct dsi_panel;
 struct dsi_panel_cmd_set;
 struct dsi_parser_utils;
 struct dsi_display_mode;
+struct device;
 
 enum dsi_panel_mi_doze {
 	DSI_PANEL_MI_DOZE_OFF,
@@ -104,7 +105,21 @@ struct dsi_panel_mi {
 	int esd_irq;
 	u32 esd_irq_flags;
 	bool esd_irq_enabled;
+	int esd_gpio;
+	int esd_gpio_second;
+	int esd_irq_second;
+	u32 esd_irq_flags_second;
+	bool esd_irq_second_enabled;
+	bool esd_irq_registered;
+	bool esd_irq_second_registered;
+	bool esd_irq_wake_enabled;
+	bool esd_irq_second_wake_enabled;
+	bool esd_teardown;
+	struct device *esd_irq_dev;
+	void *esd_irq_data;
 	bool esd_ignore_in_doze;
+	bool initialized;
+	u32 pen_fps;
 
 	u32 dbv_skip[2];
 	u32 bl_sync_threshold;
@@ -139,7 +154,7 @@ struct dsi_panel_mi {
 	int dfps_vfp_count;
 };
 
-void dsi_panel_mi_parse(struct dsi_panel *panel);
+int dsi_panel_mi_parse(struct dsi_panel *panel);
 
 void dsi_panel_mi_deinit(struct dsi_panel *panel);
 
@@ -150,6 +165,7 @@ int dsi_panel_mi_update_cmd_set(struct dsi_panel *panel,
 		enum dsi_cmd_set_type type, u8 reg, const u8 *val, size_t len);
 
 bool dsi_panel_mi_set_backlight(struct dsi_panel *panel, u32 *bl_lvl);
+void dsi_panel_mi_external_backlight_done(struct dsi_panel *panel, u32 bl_lvl);
 
 void dsi_panel_mi_leave_hbm(struct dsi_panel *panel);
 
@@ -163,7 +179,13 @@ int dsi_panel_mi_set_doze(struct dsi_panel *panel, bool doze);
 
 int dsi_panel_mi_set_lhbm(struct dsi_panel *panel, u32 nits);
 
-void dsi_panel_mi_esd_irq_ctrl(struct dsi_panel *panel, bool enable);
+/* Caller holds panel_lock. Actual registration and wake state are separate. */
+int dsi_panel_mi_esd_irq_ctrl(struct dsi_panel *panel, bool enable);
+void dsi_panel_mi_esd_irq_release(struct dsi_panel *panel);
+
+/* Caller holds panel_lock; this is a real DDIC command, not touch readiness. */
+int dsi_panel_mi_match_fps_pen(struct dsi_panel *panel,
+		const struct dsi_display_mode *mode);
 
 enum dsi_cmd_set_type dsi_panel_mi_timing_switch_type(struct dsi_panel *panel);
 
@@ -178,6 +200,10 @@ bool dsi_panel_mi_has_fps_gamma(struct dsi_panel *panel);
 void dsi_panel_mi_fps_gamma(struct dsi_panel *panel);
 
 void dsi_panel_mi_override_dfps_vfp(struct dsi_panel *panel,
+		struct dsi_display_mode *mode);
+
+/* -ENOENT selects generic DFPS; M81 modes use the shipped panel timing table. */
+int dsi_panel_mi_get_dfps_timing(struct dsi_panel *panel,
 		struct dsi_display_mode *mode);
 
 #endif /* _DSI_PANEL_MI_H_ */

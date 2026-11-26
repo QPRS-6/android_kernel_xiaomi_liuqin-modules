@@ -16,6 +16,7 @@
 #include "sde_dbg.h"
 #include "msm_drv.h"
 #include "sde_encoder.h"
+#include "msm_firstcommit_diag.h"
 #include <drm/drm_connector.h>
 
 #define to_dsi_bridge(x)     container_of((x), struct dsi_bridge, base)
@@ -195,6 +196,8 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 {
 	int rc = 0;
 	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
+	static atomic_t diag_count = ATOMIC_INIT(0);
+	bool diag;
 
 	if (!bridge) {
 		DSI_ERR("Invalid params\n");
@@ -206,12 +209,27 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 		return;
 	}
 
+	diag = msm_firstcommit_diag_take(&diag_count);
+	if (diag)
+		pr_info("SDE_FIRSTCOMMIT dsi pre_enable cached_flags=%x panel_mode=%u splash=%d fps=%u hactive=%u vactive=%u bitclk=%llu hfp=%u vfp=%u\n",
+			c_bridge->dsi_mode.dsi_mode_flags,
+			c_bridge->display->config.panel_mode,
+			c_bridge->display->is_cont_splash_enabled,
+			c_bridge->dsi_mode.timing.refresh_rate,
+			c_bridge->dsi_mode.timing.h_active,
+			c_bridge->dsi_mode.timing.v_active,
+			c_bridge->dsi_mode.timing.clk_rate_hz,
+			c_bridge->dsi_mode.timing.h_front_porch,
+			c_bridge->dsi_mode.timing.v_front_porch);
+
 	if (bridge->encoder->crtc->state->active_changed)
 		atomic_set(&c_bridge->display->panel->esd_recovery_pending, 0);
 
 	/* By this point mode should have been validated through mode_fixup */
 	rc = dsi_display_set_mode(c_bridge->display,
 			&(c_bridge->dsi_mode), 0x0);
+	if (diag)
+		pr_info("SDE_FIRSTCOMMIT dsi set_mode ret=%d\n", rc);
 	if (rc) {
 		DSI_ERR("[%d] failed to perform a mode set, rc=%d\n",
 		       c_bridge->id, rc);
@@ -227,6 +245,8 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 
 	SDE_ATRACE_BEGIN("dsi_display_prepare");
 	rc = dsi_display_prepare(c_bridge->display);
+	if (diag)
+		pr_info("SDE_FIRSTCOMMIT dsi prepare ret=%d\n", rc);
 	if (rc) {
 		DSI_ERR("[%d] DSI display prepare failed, rc=%d\n",
 		       c_bridge->id, rc);
@@ -237,6 +257,8 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 
 	SDE_ATRACE_BEGIN("dsi_display_enable");
 	rc = dsi_display_enable(c_bridge->display);
+	if (diag)
+		pr_info("SDE_FIRSTCOMMIT dsi enable ret=%d\n", rc);
 	if (rc) {
 		DSI_ERR("[%d] DSI display enable failed, rc=%d\n",
 				c_bridge->id, rc);
@@ -270,21 +292,37 @@ static void dsi_bridge_enable(struct drm_bridge *bridge)
 	display = c_bridge->display;
 
 	rc = dsi_display_post_enable(display);
-	if (rc)
+	if (rc) {
 		DSI_ERR("[%d] DSI display post enabled failed, rc=%d\n",
-		       c_bridge->id, rc);
-
-	if (display)
-		display->enabled = true;
+			       c_bridge->id, rc);
+		return;
+	}
 
 	if (display && display->drm_conn) {
-		sde_connector_helper_bridge_enable(display->drm_conn);
+		rc = sde_connector_helper_bridge_enable(display->drm_conn);
+		if (rc) {
+			DSI_ERR("[%d] first-frame/backlight handoff failed: %d\n",
+					c_bridge->id, rc);
+			return;
+		}
 		if (display->poms_pending) {
 			display->poms_pending = false;
 			sde_connector_schedule_status_work(display->drm_conn,
 				true);
 		}
 	}
+	/* Both DDIC error lines stay protected. This runs after the actual
+	 * frame/backlight handoff, not while the bridge is still unready.
+	 */
+	if (display && display->panel) {
+		dsi_panel_acquire_panel_lock(display->panel);
+		rc = dsi_panel_mi_esd_irq_ctrl(display->panel, true);
+		dsi_panel_release_panel_lock(display->panel);
+		if (rc)
+			DSI_ERR("[%d] ESD error-line arm failed: %d\n", c_bridge->id, rc);
+	}
+	if (display)
+		display->enabled = true;
 }
 
 static void dsi_bridge_disable(struct drm_bridge *bridge)
@@ -469,7 +507,7 @@ static bool dsi_bridge_mode_fixup(struct drm_bridge *bridge,
 	rc = dsi_display_find_mode(display, &dsi_mode, &new_sub_mode,
 						&panel_dsi_mode);
 	if (rc)
-		return rc;
+		return false;
 
 	/* propagate the private info to the adjusted_mode derived dsi mode */
 	dsi_mode.priv_info = panel_dsi_mode->priv_info;
@@ -1530,7 +1568,7 @@ int dsi_conn_set_dyn_bit_clk(struct drm_connector *connector, uint64_t value)
 	display->dyn_bit_clk_pending = true;
 
 	SDE_EVT32(display->dyn_bit_clk);
-	DSI_DEBUG("update dynamic bit clock rate to %llu\n", display->dyn_bit_clk);
+	DSI_DEBUG("update dynamic bit clock rate to %u\n", display->dyn_bit_clk);
 
 	return 0;
 }

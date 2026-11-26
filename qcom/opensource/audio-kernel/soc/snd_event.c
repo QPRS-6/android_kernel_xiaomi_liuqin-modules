@@ -257,7 +257,7 @@ int snd_event_client_deregister(struct device *dev)
 
 		for (i = 0; i < master->clients->num_clients; i++) {
 			d = master->clients->cl_arr[i].clnt;
-			if (c->dev == d->dev) {
+			if (c == d) {
 				dev_found = true;
 				break;
 			}
@@ -268,6 +268,7 @@ int snd_event_client_deregister(struct device *dev)
 				master->clients_found = false;
 			}
 			master->clients->cl_arr[i].dev = NULL;
+			master->clients->cl_arr[i].clnt = NULL;
 		}
 	}
 
@@ -308,6 +309,7 @@ void snd_event_mstr_add_client(struct snd_event_clients **snd_clients,
 		client->cl_arr = kzalloc(sizeof(struct snd_event_client_array),
 					 GFP_KERNEL);
 		if (!client->cl_arr) {
+			kfree(client);
 			*snd_clients = ERR_PTR(-ENOMEM);
 			return;
 		}
@@ -315,10 +317,17 @@ void snd_event_mstr_add_client(struct snd_event_clients **snd_clients,
 	} else {
 		struct snd_event_client_array *new;
 
-		new = krealloc(client->cl_arr,
-			       (client->num_clients + 1) * sizeof(*new),
-			       GFP_KERNEL | __GFP_ZERO);
+		if (client->num_clients == SIZE_MAX) {
+			kfree(client->cl_arr);
+			kfree(client);
+			*snd_clients = ERR_PTR(-EOVERFLOW);
+			return;
+		}
+		new = krealloc_array(client->cl_arr, client->num_clients + 1,
+				     sizeof(*new), GFP_KERNEL | __GFP_ZERO);
 		if (!new) {
+			kfree(client->cl_arr);
+			kfree(client);
 			*snd_clients = ERR_PTR(-ENOMEM);
 			return;
 		}
@@ -326,6 +335,7 @@ void snd_event_mstr_add_client(struct snd_event_clients **snd_clients,
 	}
 
 	client->cl_arr[client->num_clients].dev = NULL;
+	client->cl_arr[client->num_clients].clnt = NULL;
 	client->cl_arr[client->num_clients].data = data;
 	client->cl_arr[client->num_clients].compare = compare;
 	client->num_clients++;
@@ -343,6 +353,7 @@ EXPORT_SYMBOL(snd_event_mstr_add_client);
  *        with callback functions
  *
  * Returns 0 on success or error on failure.
+ * The call consumes a valid clients list on both success and failure.
  *
  * Prerequisite:
  *  clients list must not be empty.
@@ -358,28 +369,26 @@ int snd_event_master_register(struct device *dev,
 	struct snd_master *new_master;
 	int ret = 0;
 
-	if (!dev) {
+	if (!dev || !ops) {
 		pr_err("%s: dev is NULL\n", __func__);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto free_clients;
 	}
-
-	mutex_lock(&snd_event_mutex);
-	if (master) {
-		dev_err(dev, "%s: master already allocated with %pK\n",
-			__func__, master->dev);
-		ret = -EALREADY;
-		goto exit;
-	}
-	mutex_unlock(&snd_event_mutex);
 
 	if (!clients || IS_ERR(clients)) {
 		dev_err(dev, "%s: Invalid clients ptr\n", __func__);
-		return -EINVAL;
+		return IS_ERR(clients) ? PTR_ERR(clients) : -EINVAL;
+	}
+	if (!clients->num_clients) {
+		ret = -EINVAL;
+		goto free_clients;
 	}
 
 	new_master = kzalloc(sizeof(*new_master), GFP_KERNEL);
-	if (!new_master)
-		return -ENOMEM;
+	if (!new_master) {
+		ret = -ENOMEM;
+		goto free_clients;
+	}
 
 	new_master->dev = dev;
 	new_master->ops = ops;
@@ -389,6 +398,15 @@ int snd_event_master_register(struct device *dev,
 	dev_dbg(dev, "adding master to SND event FW (ops %pK)\n", ops);
 
 	mutex_lock(&snd_event_mutex);
+	/* Check under the same lock as publication; two registrations must
+	 * not overwrite a live master's state or leak its client list.
+	 */
+	if (master) {
+		mutex_unlock(&snd_event_mutex);
+		kfree(new_master);
+		ret = -EALREADY;
+		goto free_clients;
+	}
 
 	master = new_master;
 
@@ -403,6 +421,12 @@ int snd_event_master_register(struct device *dev,
 exit:
 	mutex_unlock(&snd_event_mutex);
 	return ret;
+free_clients:
+	if (!IS_ERR_OR_NULL(clients)) {
+		kfree(clients->cl_arr);
+		kfree(clients);
+	}
+	return ret;
 }
 EXPORT_SYMBOL(snd_event_master_register);
 
@@ -416,6 +440,7 @@ EXPORT_SYMBOL(snd_event_master_register);
 int snd_event_master_deregister(struct device *dev)
 {
 	int ret = 0;
+	unsigned int i;
 
 	if (!dev) {
 		pr_err("%s: dev is NULL\n", __func__);
@@ -439,6 +464,12 @@ int snd_event_master_deregister(struct device *dev)
 
 	if (master && master->clients_found)
 		ret = check_and_update_fwk_state();
+	/* Partial discovery also attaches clients. Release every attachment
+	 * so the same still-registered clients can join the next card probe.
+	 */
+	for (i = 0; i < master->clients->num_clients; i++)
+		if (master->clients->cl_arr[i].clnt)
+			master->clients->cl_arr[i].clnt->attached = false;
 
 	kfree(master->clients->cl_arr);
 	kfree(master->clients);

@@ -5,7 +5,7 @@
  */
 
 #include <linux/of_address.h>
-#include <linux/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/soc/qcom/mdt_loader.h>
 
 #include "cam_cpas_api.h"
@@ -108,11 +108,13 @@ static bool cam_lx7_cpas_cb(uint32_t handle, void *user_data,
 				"IPE/BPS UBWC decode error status=0x%08x",
 				irq_data->u.dec_err.decerr_status.value);
 		ret = true;
+		break;
 	case CAM_CAMNOC_IRQ_IPE_BPS_UBWC_ENCODE_ERROR:
 		CAM_ERR_RATE_LIMIT(CAM_ICP,
 				"IPE/BPS UBWC encode error status=0x%08x",
 				irq_data->u.enc_err.encerr_status.value);
 		ret = true;
+		break;
 	default:
 		CAM_ERR(CAM_ICP, "unhandled irq_type=%d", irq_data->irq_type);
 		break;
@@ -857,12 +859,10 @@ int cam_lx7_process_cmd(void *priv, uint32_t cmd_type,
 		rc = cam_lx7_ubwc_configure(&lx7_info->soc_info);
 		break;
 	case CAM_ICP_SEND_INIT:
-		hfi_send_system_cmd(HFI_CMD_SYS_INIT, 0, 0);
-		rc = 0;
+		rc = hfi_send_system_cmd(HFI_CMD_SYS_INIT, 0, 0);
 		break;
 	case CAM_ICP_CMD_PC_PREP:
-		hfi_send_system_cmd(HFI_CMD_SYS_PC_PREP, 0, 0);
-		rc = 0;
+		rc = hfi_send_system_cmd(HFI_CMD_SYS_PC_PREP, 0, 0);
 		break;
 	case CAM_ICP_CMD_CLK_UPDATE: {
 		rc = __cam_lx7_update_clk_rate(lx7_info, args);

@@ -1416,6 +1416,54 @@ uint32_t sde_populate_formats(
 	return i;
 }
 
+bool sde_format_mod_supported(
+		const struct sde_format_extended *format_list,
+		uint32_t format, uint64_t modifier)
+{
+	if (!format_list || !format || modifier == DRM_FORMAT_MOD_INVALID)
+		return false;
+
+	for (; format_list->fourcc_format; ++format_list) {
+		if (format_list->fourcc_format == format &&
+				format_list->modifier == modifier)
+			return true;
+	}
+
+	return false;
+}
+
+int sde_populate_format_modifiers(
+		const struct sde_format_extended *format_list,
+		uint64_t *modifiers, uint32_t modifiers_max)
+{
+	uint32_t count = 0, i;
+
+	if (!format_list || !modifiers || modifiers_max < 2)
+		return -EINVAL;
+
+	modifiers[0] = DRM_FORMAT_MOD_INVALID;
+	for (; format_list->fourcc_format; ++format_list) {
+		if (format_list->modifier == DRM_FORMAT_MOD_INVALID)
+			return -EINVAL;
+
+		for (i = 0; i < count; ++i)
+			if (modifiers[i] == format_list->modifier)
+				break;
+		if (i < count)
+			continue;
+
+		if (count >= modifiers_max - 1)
+			return -E2BIG;
+		modifiers[count++] = format_list->modifier;
+		modifiers[count] = DRM_FORMAT_MOD_INVALID;
+	}
+
+	if (!count)
+		return -EINVAL;
+
+	return count;
+}
+
 int sde_format_validate_fmt(struct msm_kms *kms,
 	const struct sde_format *sde_fmt,
 	const struct sde_format_extended *fmt_list)

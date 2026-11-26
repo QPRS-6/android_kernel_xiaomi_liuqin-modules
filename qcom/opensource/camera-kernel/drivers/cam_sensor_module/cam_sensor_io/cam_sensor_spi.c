@@ -5,6 +5,7 @@
 
 #include "cam_sensor_spi.h"
 #include "cam_debug_util.h"
+#include <linux/delay.h>
 
 static int cam_spi_txfr(struct spi_device *spi, char *txbuf,
 	char *rxbuf, int num_byte)

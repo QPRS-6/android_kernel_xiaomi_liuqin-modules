@@ -1619,7 +1619,13 @@ static void sde_rsc_deinit(struct platform_device *pdev,
 	if (!rsc)
 		return;
 
-	sde_rsc_resource_disable(rsc);
+	/*
+	 * Probe can fail before sde_rsc_resource_enable() ever increments the
+	 * refcount (for example when vsync_clk is still deferred).  Calling
+	 * disable unconditionally then logs "invalid rsc resource disable".
+	 */
+	if (atomic_read(&rsc->resource_refcount) > 0)
+		sde_rsc_resource_disable(rsc);
 	if (rsc->sw_fs_enabled)
 		regulator_disable(rsc->fs);
 	if (rsc->fs)

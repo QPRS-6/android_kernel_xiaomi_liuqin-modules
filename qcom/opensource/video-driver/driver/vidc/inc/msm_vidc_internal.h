@@ -8,6 +8,9 @@
 #define _MSM_VIDC_INTERNAL_H_
 
 #include <linux/version.h>
+#if (KERNEL_VERSION(5, 18, 0) <= LINUX_VERSION_CODE)
+#include <linux/iosys-map.h>
+#endif
 #include <linux/bits.h>
 #include <linux/workqueue.h>
 #include <linux/spinlock.h>
@@ -808,7 +811,9 @@ struct msm_vidc_alloc {
 	u8                          secure:1;
 	u8                          map_kernel:1;
 	struct dma_buf             *dmabuf;
-#if (KERNEL_VERSION(5, 15, 0) <= LINUX_VERSION_CODE)
+#if (KERNEL_VERSION(5, 18, 0) <= LINUX_VERSION_CODE)
+	struct iosys_map             dmabuf_map;
+#elif (KERNEL_VERSION(5, 15, 0) <= LINUX_VERSION_CODE)
 	struct dma_buf_map          dmabuf_map;
 #endif
 	void                       *kvaddr;

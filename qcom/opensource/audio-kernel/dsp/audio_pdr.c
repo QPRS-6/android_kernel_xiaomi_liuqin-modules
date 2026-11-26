@@ -22,17 +22,30 @@ static struct audio_pdr_service audio_pdr_services[AUDIO_PDR_DOMAIN_MAX] = {
 
 void *audio_pdr_service_register(int domain_id, void (*cb)(int, char *, void *))
 {
+	void *service;
+	struct audio_pdr_service *entry;
+
 	if ((domain_id < 0) ||
 	    (domain_id >= AUDIO_PDR_DOMAIN_MAX)) {
 		pr_err("%s: Invalid service ID %d\n", __func__, domain_id);
 		return ERR_PTR(-EINVAL);
 	}
 
-	audio_pdr_services[domain_id].pdr_handle = pdr_handle_alloc(cb, NULL);
-
-	return pdr_add_lookup(audio_pdr_services[domain_id].pdr_handle,
-			      audio_pdr_services[domain_id].service_name,
-			      audio_pdr_services[domain_id].service_path);
+	entry = &audio_pdr_services[domain_id];
+	if (entry->pdr_handle)
+		return ERR_PTR(-EALREADY);
+	entry->pdr_handle = pdr_handle_alloc(cb, NULL);
+	if (IS_ERR_OR_NULL(entry->pdr_handle)) {
+		service = entry->pdr_handle ? entry->pdr_handle : ERR_PTR(-ENOMEM);
+		entry->pdr_handle = NULL;
+		return service;
+	}
+	service = pdr_add_lookup(entry->pdr_handle, entry->service_name, entry->service_path);
+	if (IS_ERR_OR_NULL(service)) {
+		pdr_handle_release(entry->pdr_handle);
+		entry->pdr_handle = NULL;
+	}
+	return service;
 }
 EXPORT_SYMBOL(audio_pdr_service_register);
 
@@ -43,7 +56,10 @@ int audio_pdr_service_deregister(int domain_id)
 		pr_err("%s: Invalid service ID %d\n", __func__, domain_id);
 		return -EINVAL;
 	}
-	pdr_handle_release(audio_pdr_services[domain_id].pdr_handle);
+	if (audio_pdr_services[domain_id].pdr_handle) {
+		pdr_handle_release(audio_pdr_services[domain_id].pdr_handle);
+		audio_pdr_services[domain_id].pdr_handle = NULL;
+	}
 
 	return 0;
 }

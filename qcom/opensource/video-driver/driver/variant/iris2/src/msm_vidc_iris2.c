@@ -1033,7 +1033,7 @@ static int __boot_firmware_iris2(struct msm_vidc_core *vidc_core)
 
 	if (!core) {
 		d_vpr_e("%s: NULL core\n", __func__);
-		return 0;
+		return -EINVAL;
 	}
 
 	ctrl_init_val = BIT(0);
@@ -1049,14 +1049,14 @@ static int __boot_firmware_iris2(struct msm_vidc_core *vidc_core)
 
 		if ((ctrl_status & CTRL_ERROR_STATUS__M_IRIS2) == 0x4) {
 			d_vpr_e("invalid setting for UC_REGION\n");
-			break;
+			return -EINVAL;
 		}
 
 		usleep_range(50, 100);
 		count++;
 	}
 
-	if (count >= max_tries) {
+	if (!ctrl_status) {
 		d_vpr_e("Error booting up vidc firmware\n");
 		return -ETIME;
 	}

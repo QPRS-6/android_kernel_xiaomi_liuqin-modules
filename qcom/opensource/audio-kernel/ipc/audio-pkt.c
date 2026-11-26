@@ -580,18 +580,18 @@ static int audio_pkt_plaform_driver_register_gpr(struct platform_device *pdev,
 	if (!ap_priv)
 		return -ENOMEM;
 
-	ret = gpr_driver_register(&audio_pkt_driver);
-	if (ret < 0) {
-		dev_err(&pdev->dev, "%s: registering to gpr driver failed, err = %d\n",
-			__func__, ret);
-		goto err;
-	}
-
 	mutex_init(&ap_priv->lock);
 	ap_priv->status = AUDIO_PKT_INIT;
 	ap_priv->ap_dev = audpkt_dev;
 	ap_priv->dev = audpkt_dev->dev;
-err:
+	ret = gpr_driver_register(&audio_pkt_driver);
+	if (ret < 0) {
+		dev_err(&pdev->dev, "%s: registering to gpr driver failed, err = %d\n",
+			__func__, ret);
+		mutex_destroy(&ap_priv->lock);
+		ap_priv = NULL;
+		return ret;
+	}
 	return ret;
 }
 
@@ -621,8 +621,7 @@ static int audio_pkt_platform_driver_probe(struct platform_device *pdev)
 		goto err_chrdev;
 	}
 
-	audpkt_dev->audio_pkt_class = class_create(THIS_MODULE,
-						   AUDPKT_DRIVER_NAME);
+	audpkt_dev->audio_pkt_class = class_create(AUDPKT_DRIVER_NAME);
 	if (IS_ERR(audpkt_dev->audio_pkt_class)) {
 		ret = PTR_ERR(audpkt_dev->audio_pkt_class);
 		AUDIO_PKT_ERR("class_create failed ret:%ld\n",
@@ -664,6 +663,7 @@ static int audio_pkt_platform_driver_probe(struct platform_device *pdev)
 	if (ret < 0) {
 		dev_err(&pdev->dev, "%s: Failed to register with gpr, err = %d\n",
 			__func__, ret);
+		cdev_del(&audpkt_dev->cdev);
 		goto free_dev;
 	}
 
@@ -678,7 +678,7 @@ free_dev:
 err_device:
 	class_destroy(audpkt_dev->audio_pkt_class);
 err_class:
-	unregister_chrdev_region(MAJOR(audpkt_dev->audio_pkt_major),
+	unregister_chrdev_region(audpkt_dev->audio_pkt_major,
 				 MINOR_NUMBER_COUNT);
 err_chrdev:
 done:
@@ -709,9 +709,11 @@ static int audio_pkt_platform_driver_remove(struct platform_device *adev)
 		cdev_del(&audpkt_dev->cdev);
 		device_destroy(audpkt_dev->audio_pkt_class,audpkt_dev->audio_pkt_major);
 		class_destroy(audpkt_dev->audio_pkt_class);
-		unregister_chrdev_region(MAJOR(audpkt_dev->audio_pkt_major),
+		unregister_chrdev_region(audpkt_dev->audio_pkt_major,
 				 MINOR_NUMBER_COUNT);
 	}
+	mutex_destroy(&ap_priv->lock);
+	platform_set_drvdata(adev, NULL);
 
 	//of_platform_depopulate(&adev->dev);
 	AUDIO_PKT_INFO("Audio Packet Port Driver Removed\n");

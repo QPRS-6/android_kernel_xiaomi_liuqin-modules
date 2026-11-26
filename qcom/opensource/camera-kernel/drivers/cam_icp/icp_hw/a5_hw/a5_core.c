@@ -620,11 +620,11 @@ int cam_a5_process_cmd(void *device_priv, uint32_t cmd_type,
 		rc = cam_a5_power_resume(a5_dev, *((bool *)cmd_args));
 		break;
 	case CAM_ICP_SEND_INIT:
-		hfi_send_system_cmd(HFI_CMD_SYS_INIT, 0, 0);
+		rc = hfi_send_system_cmd(HFI_CMD_SYS_INIT, 0, 0);
 		break;
 
 	case CAM_ICP_CMD_PC_PREP:
-		hfi_send_system_cmd(HFI_CMD_SYS_PC_PREP, 0, 0);
+		rc = hfi_send_system_cmd(HFI_CMD_SYS_PC_PREP, 0, 0);
 		break;
 
 	case CAM_ICP_CMD_VOTE_CPAS: {

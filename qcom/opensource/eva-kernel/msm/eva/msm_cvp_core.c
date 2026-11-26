@@ -4,6 +4,7 @@
  */
 
 #include <linux/dma-direction.h>
+#include <linux/module.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include "msm_cvp_core.h"
@@ -221,6 +222,10 @@ void *msm_cvp_open(int core_id, int session_type)
 	inst->debugfs_root =
 		msm_cvp_debugfs_init_inst(inst, core->debugfs_root);
 
+	/* DSP sessions, including pending secure reclaim, outlive userspace fds. */
+	if (session_type == MSM_CVP_DSP)
+		__module_get(THIS_MODULE);
+
 	return inst;
 fail_init:
 	__deinit_session_queue(inst);
@@ -345,6 +350,7 @@ wait:
 int msm_cvp_destroy(struct msm_cvp_inst *inst)
 {
 	struct msm_cvp_core *core;
+	bool dsp_session;
 
 	if (!inst || !inst->core) {
 		dprintk(CVP_ERR, "%s: invalid params\n", __func__);
@@ -352,6 +358,7 @@ int msm_cvp_destroy(struct msm_cvp_inst *inst)
 	}
 
 	core = inst->core;
+	dsp_session = inst->session_type == MSM_CVP_DSP;
 
 	/* Ensure no path has core->clk_lock and core->lock sequence */
 	mutex_lock(&core->lock);
@@ -379,6 +386,8 @@ int msm_cvp_destroy(struct msm_cvp_inst *inst)
 		"sess", inst, hash32_ptr(inst->session));
 	inst->session = (void *)0xdeadbeef;
 	kfree(inst);
+	if (dsp_session)
+		module_put(THIS_MODULE);
 	return 0;
 }
 
@@ -402,8 +411,18 @@ int msm_cvp_close(void *instance)
 
 	if (inst->session_type != MSM_CVP_BOOT) {
 		msm_cvp_cleanup_instance(inst);
-		msm_cvp_session_deinit(inst);
+		rc = msm_cvp_session_deinit(inst);
+		if (rc)
+			return rc;
 	}
+
+	/* Failed DSP unmap/reclaim leaves buffers owned by this instance. */
+	mutex_lock(&inst->cvpdspbufs.lock);
+	if (!list_empty(&inst->cvpdspbufs.list))
+		rc = -EBUSY;
+	mutex_unlock(&inst->cvpdspbufs.lock);
+	if (rc)
+		return rc;
 
 	rc = msm_cvp_comm_try_state(inst, MSM_CVP_CORE_UNINIT);
 	if (rc) {

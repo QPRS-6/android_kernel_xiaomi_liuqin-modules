@@ -48,6 +48,28 @@ uint32_t sde_populate_formats(
 		uint32_t pixel_formats_max);
 
 /**
+ * sde_format_mod_supported - check an exact per-pipe format/modifier pair
+ * @format_list: zero-fourcc-terminated hardware capability table
+ * @format: DRM FourCC code
+ * @modifier: complete, unmodified DRM format modifier token
+ * Return: true only for a pair explicitly present in the table
+ */
+bool sde_format_mod_supported(
+		const struct sde_format_extended *format_list,
+		uint32_t format, uint64_t modifier);
+
+/**
+ * sde_populate_format_modifiers - build a unique DRM plane modifier list
+ * @format_list: zero-fourcc-terminated hardware capability table
+ * @modifiers: output array, including DRM_FORMAT_MOD_INVALID terminator
+ * @modifiers_max: capacity of the output array including the terminator
+ * Return: number of modifiers excluding the terminator, or a negative errno
+ */
+int sde_populate_format_modifiers(
+		const struct sde_format_extended *format_list,
+		uint64_t *modifiers, uint32_t modifiers_max);
+
+/**
  * sde_format_get_plane_sizes - calculate size and layout of given buffer format
  * @fmt:             pointer to sde_format
  * @w:               width of the buffer

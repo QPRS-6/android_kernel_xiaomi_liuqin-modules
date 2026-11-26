@@ -99,15 +99,18 @@ struct msm_asoc_mach_data {
 	int backend_used;
 	struct prm_earpa_hw_intf_config upd_config;
 	int wsa_hac_enabled; /* four wsa connected to single wsa master */
+	struct wcd_mbhc_config mbhc_cfg;
+	void *mbhc_calibration;
+	unsigned int dmic_gpio_cnt[4];
+	struct device_node **ssr_nodes;
+	unsigned int num_ssr_nodes;
+	bool card_registered;
+	bool ssr_registered;
+	bool ssr_online;
+	bool removing;
 };
 
-static bool is_initial_boot;
-static bool codec_reg_done;
-static struct snd_soc_card snd_soc_card_waipio_msm;
-static int dmic_0_1_gpio_cnt;
-static int dmic_2_3_gpio_cnt;
-static int dmic_4_5_gpio_cnt;
-static int dmic_6_7_gpio_cnt;
+static const struct snd_soc_card snd_soc_card_waipio_msm;
 
 static void *def_wcd_mbhc_cal(void);
 
@@ -119,7 +122,7 @@ static int msm_int_wsa_init(struct snd_soc_pcm_runtime*);
  * Need to report LINEIN
  * if R/L channel impedance is larger than 5K ohm
  */
-static struct wcd_mbhc_config wcd_mbhc_cfg = {
+static const struct wcd_mbhc_config wcd_mbhc_cfg = {
 	.read_fw_bin = false,
 	.calibration = NULL,
 #if defined(CONFIG_TARGET_PRODUCT_ZIYI)
@@ -149,10 +152,12 @@ static struct wcd_mbhc_config wcd_mbhc_cfg = {
 static int usbhs_direction_get(struct snd_kcontrol *kcontrol,
 			       struct snd_ctl_elem_value *ucontrol)
 {
-	if (wcd_mbhc_cfg.flip_switch)
-		ucontrol->value.integer.value[0] = 1;
-	else
-		ucontrol->value.integer.value[0] = 0;
+	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
+	struct msm_asoc_mach_data *pdata = snd_soc_card_get_drvdata(component->card);
+
+	if (!pdata)
+		return -ENODEV;
+	ucontrol->value.integer.value[0] = READ_ONCE(pdata->mbhc_cfg.flip_switch);
 	return 0;
 }
 static const struct snd_kcontrol_new msm_common_snd_controls[] = {
@@ -166,10 +171,10 @@ static bool msm_usbc_swap_gnd_mic(struct snd_soc_component *component, bool acti
 	struct msm_asoc_mach_data *pdata =
 				snd_soc_card_get_drvdata(card);
 
-	if (!pdata->fsa_handle)
+	if (!pdata || !pdata->fsa_handle)
 		return false;
 
-	wcd_mbhc_cfg.flip_switch = true;
+	WRITE_ONCE(pdata->mbhc_cfg.flip_switch, true);
 	return fsa4480_switch_event(pdata->fsa_handle, FSA_MIC_GND_SWAP);
 }
 
@@ -321,9 +326,54 @@ static void msm_set_upd_config(struct snd_soc_pcm_runtime *rtd)
 		pr_err("%s: upd cdc duty cycling registration failed\n", __func__);
 }
 
+/* AGM carries samples through the ADSP graph, not a host ALSA DMA ring.
+ * These externally opened backend PCMs still need the control-interface
+ * constraints provided by the 5.10 dummy platform. The 6.6 dummy open skips
+ * them; an empty access mask otherwise rejects both playback and capture
+ * before the physical codec's hw_params or the DSP graph can be prepared.
+ * Keep the old bounded interface limits, without claiming mmap, DMA storage,
+ * period IRQs or sample progress. The ASoC core intersects the real DAIs next.
+ */
+static const struct snd_pcm_hardware msm_waipio_backend_hardware = {
+	.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
+	.buffer_bytes_max = 128 * 1024,
+	.period_bytes_min = PAGE_SIZE,
+	.period_bytes_max = PAGE_SIZE * 2,
+	.periods_min = 2,
+	.periods_max = 128,
+};
+
+static int msm_waipio_snd_startup(struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = asoc_substream_to_rtd(substream);
+	const struct snd_soc_dai_link *link = rtd->dai_link;
+	const struct snd_pcm_hardware *hw = &substream->runtime->hw;
+	int ret;
+
+	/* Do not replace a real DMA platform, a DPCM stream, or constraints
+	 * already installed by another component's open callback.
+	 */
+	if (!link->no_pcm && !link->dynamic && link->num_platforms == 1 &&
+	    link->platforms && !link->platforms[0].of_node &&
+	    link->platforms[0].name &&
+	    !strcmp(link->platforms[0].name, "snd-soc-dummy") &&
+	    link->num_cpus == 1 &&
+	    snd_soc_dai_is_dummy(asoc_rtd_to_cpu(rtd, 0)) &&
+	    !hw->info && !hw->buffer_bytes_max &&
+	    !hw->period_bytes_min && !hw->period_bytes_max &&
+	    !hw->periods_min && !hw->periods_max) {
+		ret = snd_soc_set_runtime_hwparams(substream,
+						 &msm_waipio_backend_hardware);
+		if (ret)
+			return ret;
+	}
+
+	return msm_common_snd_startup(substream);
+}
+
 static struct snd_soc_ops msm_common_be_ops = {
 	.hw_params = msm_common_snd_hw_params,
-	.startup = msm_common_snd_startup,
+	.startup = msm_waipio_snd_startup,
 	.shutdown = msm_common_snd_shutdown,
 };
 
@@ -334,7 +384,7 @@ static int msm_dmic_event(struct snd_soc_dapm_widget *w,
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
 	int ret = 0;
 	u32 dmic_idx;
-	int *dmic_gpio_cnt;
+	unsigned int *dmic_gpio_cnt;
 	struct device_node *dmic_gpio;
 	char  *wname;
 
@@ -352,26 +402,28 @@ static int msm_dmic_event(struct snd_soc_dapm_widget *w,
 	}
 
 	pdata = snd_soc_card_get_drvdata(component->card);
+	if (!pdata)
+		return -ENODEV;
 
 	switch (dmic_idx) {
 	case 0:
 	case 1:
-		dmic_gpio_cnt = &dmic_0_1_gpio_cnt;
+		dmic_gpio_cnt = &pdata->dmic_gpio_cnt[0];
 		dmic_gpio = pdata->dmic01_gpio_p;
 		break;
 	case 2:
 	case 3:
-		dmic_gpio_cnt = &dmic_2_3_gpio_cnt;
+		dmic_gpio_cnt = &pdata->dmic_gpio_cnt[1];
 		dmic_gpio = pdata->dmic23_gpio_p;
 		break;
 	case 4:
 	case 5:
-		dmic_gpio_cnt = &dmic_4_5_gpio_cnt;
+		dmic_gpio_cnt = &pdata->dmic_gpio_cnt[2];
 		dmic_gpio = pdata->dmic45_gpio_p;
 		break;
 	case 6:
 	case 7:
-		dmic_gpio_cnt = &dmic_6_7_gpio_cnt;
+		dmic_gpio_cnt = &pdata->dmic_gpio_cnt[3];
 		dmic_gpio = pdata->dmic67_gpio_p;
 		break;
 	default:
@@ -385,8 +437,9 @@ static int msm_dmic_event(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		(*dmic_gpio_cnt)++;
-		if (*dmic_gpio_cnt == 1) {
+		if (*dmic_gpio_cnt == UINT_MAX)
+			return -EOVERFLOW;
+		if (*dmic_gpio_cnt == 0) {
 			ret = msm_cdc_pinctrl_select_active_state(
 						dmic_gpio);
 			if (ret < 0) {
@@ -395,11 +448,12 @@ static int msm_dmic_event(struct snd_soc_dapm_widget *w,
 				return ret;
 			}
 		}
-
+		(*dmic_gpio_cnt)++;
 		break;
 	case SND_SOC_DAPM_POST_PMD:
-		(*dmic_gpio_cnt)--;
-		if (*dmic_gpio_cnt == 0) {
+		if (!*dmic_gpio_cnt)
+			return 0;
+		if (*dmic_gpio_cnt == 1) {
 			ret = msm_cdc_pinctrl_select_sleep_state(
 					dmic_gpio);
 			if (ret < 0) {
@@ -408,6 +462,7 @@ static int msm_dmic_event(struct snd_soc_dapm_widget *w,
 				return ret;
 			}
 		}
+		(*dmic_gpio_cnt)--;
 		break;
 	default:
 		pr_err("%s: invalid DAPM event %d\n", __func__, event);
@@ -1297,114 +1352,197 @@ static struct snd_soc_dai_link pre_msm_tdm_cs35l41_dai_links_virt[] = {
 	},
 };
 
-static struct snd_soc_dai_link msm_waipio_dai_links[
-#if 0
-			ARRAY_SIZE(msm_wsa_cdc_dma_be_dai_links) +
-			ARRAY_SIZE(msm_wsa2_cdc_dma_be_dai_links) +
-			ARRAY_SIZE(msm_wsa_wsa2_cdc_dma_be_dai_links) +
-#endif
-	ARRAY_SIZE(msm_rx_tx_cdc_dma_be_dai_links) +
-	ARRAY_SIZE(msm_va_cdc_dma_be_dai_links) +
-	ARRAY_SIZE(ext_disp_be_dai_link) + ARRAY_SIZE(msm_common_be_dai_links) +
-	ARRAY_SIZE(msm_wcn_be_dai_links) + ARRAY_SIZE(msm_wcn_btfm_be_dai_links) +
-	ARRAY_SIZE(msm_mi2s_dai_links) + ARRAY_SIZE(msm_tdm_dai_links)];
+#define MSM_WAIPIO_LINKS_MAX (ARRAY_SIZE(msm_rx_tx_cdc_dma_be_dai_links) + \
+	ARRAY_SIZE(msm_tx_cdc_dma_be_dai_links) + \
+	ARRAY_SIZE(msm_hac_wsa_cdc_dma_be_dai_links) + \
+	ARRAY_SIZE(msm_wsa_cdc_dma_be_dai_links) + \
+	ARRAY_SIZE(msm_wsa2_cdc_dma_be_dai_links) + \
+	ARRAY_SIZE(msm_wsa_wsa2_cdc_dma_be_dai_links) + \
+	ARRAY_SIZE(msm_va_cdc_dma_be_dai_links) + \
+	ARRAY_SIZE(ext_disp_be_dai_link) + ARRAY_SIZE(msm_common_be_dai_links) + \
+	ARRAY_SIZE(msm_wcn_be_dai_links) + ARRAY_SIZE(msm_wcn_btfm_be_dai_links) + \
+	ARRAY_SIZE(msm_mi2s_dai_links) + ARRAY_SIZE(msm_tdm_dai_links))
+
+static int msm_clone_link_components(struct device *dev,
+				    struct snd_soc_dai_link_component **components,
+				    unsigned int count)
+{
+	struct snd_soc_dai_link_component *copy;
+	size_t bytes = array_size(count, sizeof(*copy));
+
+	if (!count) {
+		*components = NULL;
+		return 0;
+	}
+	if (!*components)
+		return -EINVAL;
+	if (bytes == SIZE_MAX)
+		return -EOVERFLOW;
+	copy = devm_kmemdup(dev, *components, bytes, GFP_KERNEL);
+	if (!copy)
+		return -ENOMEM;
+	*components = copy;
+	return 0;
+}
+
+static int msm_clone_card_components(struct snd_soc_card *card)
+{
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < card->num_links; i++) {
+		struct snd_soc_dai_link *link = &card->dai_link[i];
+
+		ret = msm_clone_link_components(card->dev, &link->cpus, link->num_cpus);
+		if (ret)
+			return ret;
+		ret = msm_clone_link_components(card->dev, &link->codecs, link->num_codecs);
+		if (ret)
+			return ret;
+		ret = msm_clone_link_components(card->dev, &link->platforms, link->num_platforms);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static void msm_put_codec_node(void *data);
+
+static int msm_liuqin_speaker_components(struct snd_soc_card *card)
+{
+	static const char * const prefixes[] = { "TL", "TR", "BR", "BL" };
+	struct snd_soc_dai_link_component *speakers;
+	struct device_node *node;
+	unsigned int i, count = 0, mask = 0, links = 0;
+
+	if (get_hw_version_platform() != HARDWARE_PROJECT_M81)
+		return 0;
+	speakers = devm_kcalloc(card->dev, ARRAY_SIZE(prefixes), sizeof(*speakers), GFP_KERNEL);
+	if (!speakers)
+		return -ENOMEM;
+	/* M81 has four independent CS35L41 endpoints. Resolve their real OF
+	 * identities, not another device's compile-time I2C bus/address names.
+	 */
+	for_each_compatible_node(node, NULL, "cirrus,cs35l41") {
+		const char *prefix;
+		int ret;
+
+		if (!of_device_is_available(node))
+			continue;
+		ret = of_property_read_string(node, "sound-name-prefix", &prefix);
+		if (ret) {
+			of_node_put(node);
+			return ret;
+		}
+		for (i = 0; i < ARRAY_SIZE(prefixes); i++)
+			if (!strcmp(prefix, prefixes[i]))
+				break;
+		if (i == ARRAY_SIZE(prefixes) || mask & BIT(i)) {
+			of_node_put(node);
+			return -EINVAL;
+		}
+		mask |= BIT(i);
+		speakers[i].of_node = of_node_get(node);
+		ret = devm_add_action_or_reset(card->dev, msm_put_codec_node, speakers[i].of_node);
+		if (ret) {
+			of_node_put(node);
+			return ret;
+		}
+		speakers[i].dai_name = "cs35l41-pcm";
+		count++;
+	}
+	if (count != ARRAY_SIZE(prefixes))
+		return -ENODEV;
+	for (i = 0; i < card->num_links; i++) {
+		struct snd_soc_dai_link *link = &card->dai_link[i];
+
+		if (!strcmp(link->name, LPASS_BE_TERT_TDM_RX_0) ||
+		    !strcmp(link->name, LPASS_BE_TERT_TDM_RX_0_VIRT) ||
+		    !strcmp(link->name, LPASS_BE_TERT_TDM_TX_0)) {
+			link->codecs = speakers;
+			link->num_codecs = count;
+			links++;
+		}
+	}
+	return links == 3 ? 0 : -EINVAL;
+}
+
+static void msm_put_codec_node(void *data)
+{
+	of_node_put(data);
+}
 
 static int msm_populate_dai_link_component_of_node(
 					struct snd_soc_card *card)
 {
-	int i, j, index, ret = 0;
+	int i, j, index, ret, codec_names;
 	struct device *cdev = card->dev;
 	struct snd_soc_dai_link *dai_link = card->dai_link;
-	struct device_node *np = NULL;
-	int codecs_enabled = 0;
-	struct snd_soc_dai_link_component *codecs_comp = NULL;
 
-	if (!cdev) {
-		dev_err(cdev, "%s: Sound card device memory NULL\n", __func__);
+	if (!cdev || !cdev->of_node)
 		return -ENODEV;
-	}
+	codec_names = of_property_count_strings(cdev->of_node, "asoc-codec-names");
+	if (codec_names <= 0 || codec_names != of_count_phandle_with_args(cdev->of_node,
+								   "asoc-codec", NULL))
+		return -EINVAL;
 
 	for (i = 0; i < card->num_links; i++) {
+		struct snd_soc_dai_link *link = &dai_link[i];
+		unsigned int original_count = link->num_codecs;
+		unsigned int enabled = 0;
+		bool dt_codecs = false;
+
 		if (dai_link[i].init == NULL)
 			dai_link[i].init = &msm_common_dai_link_init;
 
-		/* populate codec_of_node for snd card dai links */
-		if (dai_link[i].num_codecs > 0) {
-			for (j = 0; j < dai_link[i].num_codecs; j++) {
-				if (dai_link[i].codecs[j].of_node ||
-						!dai_link[i].codecs[j].name)
-					continue;
+		/* Name-only I2C codecs remain real named components when no DT
+		 * codec in this link is selected. RX/TX multi-codec alternatives
+		 * are instead selected only from the stock available phandles.
+		 */
+		for (j = 0; j < original_count; j++) {
+			struct snd_soc_dai_link_component *codec = &link->codecs[j];
+			struct device_node *np;
 
-				index = of_property_match_string(cdev->of_node,
-						"asoc-codec-names",
-						dai_link[i].codecs[j].name);
-				if (index < 0)
-					continue;
-				np = of_parse_phandle(cdev->of_node,
-						      "asoc-codec",
-						      index);
-				if (!np) {
-					dev_err(cdev, "%s: retrieving phandle for codec %s failed\n",
-						__func__,
-						dai_link[i].codecs[j].name);
-					ret = -ENODEV;
-					goto err;
-				}
-				dai_link[i].codecs[j].of_node = np;
-				dai_link[i].codecs[j].name = NULL;
+			if (codec->of_node) {
+				dt_codecs = true;
+				if (!of_device_is_available(codec->of_node))
+					codec->of_node = NULL;
+				continue;
 			}
+			if (!codec->name)
+				return -EINVAL;
+			index = of_property_match_string(cdev->of_node, "asoc-codec-names", codec->name);
+			if (index < 0) {
+				if (index == -ENODATA)
+					continue;
+				return index;
+			}
+			dt_codecs = true;
+			np = of_parse_phandle(cdev->of_node, "asoc-codec", index);
+			if (!np)
+				return -ENODEV;
+			if (!of_device_is_available(np)) {
+				dev_dbg(cdev, "%s: stock disabled codec %s\n", __func__, codec->name);
+				of_node_put(np);
+				codec->name = NULL;
+				continue;
+			}
+			ret = devm_add_action_or_reset(cdev, msm_put_codec_node, np);
+			if (ret)
+				return ret;
+			codec->of_node = np;
+			codec->name = NULL;
 		}
+		if (!dt_codecs)
+			continue;
+		for (j = 0; j < original_count; j++)
+			if (link->codecs[j].of_node)
+				link->codecs[enabled++] = link->codecs[j];
+		if (!enabled)
+			return -ENODEV;
+		link->num_codecs = enabled;
 	}
-
-	/* In multi-codec scenario, check if codecs are enabled for this platform */
-	for (i = 0; i < card->num_links; i++) {
-		codecs_enabled = 0;
-		if (dai_link[i].num_codecs > 1) {
-			for (j = 0; j < dai_link[i].num_codecs; j++) {
-				if (!dai_link[i].codecs[j].of_node)
-					continue;
-
-				np = dai_link[i].codecs[j].of_node;
-				if (!of_device_is_available(np)) {
-				    dev_err(cdev, "%s: codec is disabled: %s\n",
-								__func__,
-								np->full_name);
-							dai_link[i].codecs[j].of_node = NULL;
-							continue;
-				}
-
-				codecs_enabled++;
-			}
-			if (codecs_enabled > 0 &&
-				    codecs_enabled < dai_link[i].num_codecs) {
-				codecs_comp = devm_kzalloc(cdev,
-				    sizeof(struct snd_soc_dai_link_component)
-				    * codecs_enabled, GFP_KERNEL);
-				if (!codecs_comp) {
-					dev_err(cdev, "%s: %s dailink codec component alloc failed\n",
-						__func__, dai_link[i].name);
-					ret = -ENOMEM;
-					goto err;
-				}
-				index = 0;
-				for (j = 0; j < dai_link[i].num_codecs; j++) {
-					if(dai_link[i].codecs[j].of_node) {
-						codecs_comp[index].of_node =
-						  dai_link[i].codecs[j].of_node;
-						codecs_comp[index].dai_name =
-						  dai_link[i].codecs[j].dai_name;
-						codecs_comp[index].name = NULL;
-						index++;
-					}
-				}
-				dai_link[i].codecs = codecs_comp;
-				dai_link[i].num_codecs = codecs_enabled;
-			}
-		}
-	}
-
-err:
-	return ret;
+	return 0;
 }
 
 static int msm_audrx_stub_init(struct snd_soc_pcm_runtime *rtd)
@@ -1448,9 +1586,6 @@ static struct snd_soc_dai_link msm_stub_be_dai_links[] = {
 	},
 };
 
-static struct snd_soc_dai_link msm_stub_dai_links[
-			 ARRAY_SIZE(msm_stub_be_dai_links)];
-
 static const struct of_device_id waipio_asoc_machine_of_match[]  = {
 	{ .compatible = "qcom,waipio-asoc-snd",
 	  .data = "codec"},
@@ -1464,7 +1599,6 @@ static int msm_snd_card_late_probe(struct snd_soc_card *card)
 	struct snd_soc_component *component = NULL;
 	struct snd_soc_pcm_runtime *rtd;
 	int ret = 0;
-	void *mbhc_calibration;
 	bool is_wcd937x = false;
 	struct msm_asoc_mach_data *pdata = NULL;
 
@@ -1473,6 +1607,8 @@ static int msm_snd_card_late_probe(struct snd_soc_card *card)
 		dev_err(card->dev, "%s: asoc mach data is null!\n", __func__);
 		return -EINVAL;
 	}
+	if (pdata->ssr_online)
+		snd_card_notify_user(SND_CARD_STATUS_ONLINE);
 
 	if (pdata->wcd_disabled)
 		return 0;
@@ -1484,7 +1620,7 @@ static int msm_snd_card_late_probe(struct snd_soc_card *card)
 	if (!rtd) {
 		dev_err(card->dev,
 			"%s: snd_soc_get_pcm_runtime for %s failed!\n",
-			__func__, card->dai_link[0]);
+			__func__, card->dai_link[0].name);
 		return -EINVAL;
 	}
 
@@ -1499,26 +1635,50 @@ static int msm_snd_card_late_probe(struct snd_soc_card *card)
 		}
 	}
 
-	mbhc_calibration = def_wcd_mbhc_cal();
-	if (!mbhc_calibration)
-		return -ENOMEM;
-	wcd_mbhc_cfg.calibration = mbhc_calibration;
+	/* This allocation belongs to the platform, not a late devres action.
+	 * It must outlive component/card teardown on both immediate binds and
+	 * a later ASoC rebind; the platform cleanup frees it after unregister.
+	 */
+	if (!pdata->mbhc_calibration) {
+		pdata->mbhc_calibration = def_wcd_mbhc_cal();
+		if (!pdata->mbhc_calibration)
+			return -ENOMEM;
+	}
+	pdata->mbhc_cfg.calibration = pdata->mbhc_calibration;
 
 	if (!is_wcd937x)
-		ret = wcd938x_mbhc_hs_detect(component, &wcd_mbhc_cfg);
+		ret = wcd938x_mbhc_hs_detect(component, &pdata->mbhc_cfg);
 	else
-		ret = wcd937x_mbhc_hs_detect(component, &wcd_mbhc_cfg);
+		ret = wcd937x_mbhc_hs_detect(component, &pdata->mbhc_cfg);
 
 	if (ret) {
 		dev_err(component->dev, "%s: mbhc hs detect failed, err:%d\n",
 			__func__, ret);
-		goto err_hs_detect;
 	}
-	return 0;
-
-err_hs_detect:
-	kfree(mbhc_calibration);
 	return ret;
+}
+
+static int msm_snd_card_remove(struct snd_soc_card *card)
+{
+	struct msm_asoc_mach_data *pdata = snd_soc_card_get_drvdata(card);
+
+	if (pdata) {
+		/* ALSA frees this proc tree with its snd_card. Never retain a
+		 * pointer into it across failed binds or component rebinds.
+		 */
+		pdata->codec_root = NULL;
+		memset(pdata->dmic_gpio_cnt, 0, sizeof(pdata->dmic_gpio_cnt));
+	}
+	snd_card_notify_user(SND_CARD_STATUS_OFFLINE);
+	return 0;
+}
+
+static int msm_snd_card_probe(struct snd_soc_card *card)
+{
+	struct msm_asoc_mach_data *pdata = snd_soc_card_get_drvdata(card);
+
+	/* Makes the core run our remove callback even if late_probe fails. */
+	return !pdata || pdata->removing ? -ENODEV : 0;
 }
 
 static struct snd_soc_card *populate_snd_card_dailinks(struct device *dev,
@@ -1526,6 +1686,7 @@ static struct snd_soc_card *populate_snd_card_dailinks(struct device *dev,
 {
 	struct snd_soc_card *card = NULL;
 	struct snd_soc_dai_link *dailink = NULL;
+	struct snd_soc_dai_link *msm_waipio_dai_links = NULL;
 	int total_links = 0;
 	int rc = 0;
 	u32 val = 0;
@@ -1545,7 +1706,22 @@ static struct snd_soc_card *populate_snd_card_dailinks(struct device *dev,
 	}
 
 	if (!strcmp(match->data, "codec")) {
-		card = &snd_soc_card_waipio_msm;
+		card = devm_kmemdup(dev, &snd_soc_card_waipio_msm, sizeof(*card), GFP_KERNEL);
+		if (!card)
+			return ERR_PTR(-ENOMEM);
+		msm_waipio_dai_links = devm_kcalloc(dev, MSM_WAIPIO_LINKS_MAX,
+						 sizeof(*msm_waipio_dai_links), GFP_KERNEL);
+		if (!msm_waipio_dai_links)
+			return ERR_PTR(-ENOMEM);
+	} else if (!strcmp(match->data, "stub_codec")) {
+		card = devm_kmemdup(dev, &snd_soc_card_stub_msm, sizeof(*card), GFP_KERNEL);
+		if (!card)
+			return ERR_PTR(-ENOMEM);
+	} else {
+		return ERR_PTR(-EINVAL);
+	}
+
+	if (!strcmp(match->data, "codec")) {
 
 		/* late probe uses dai link at index '0' to get wcd component */
 		if (pdata->wsa_hac_enabled) {
@@ -1618,27 +1794,22 @@ static struct snd_soc_card *populate_snd_card_dailinks(struct device *dev,
 			    (is_pre_dev_platform == HARDWARE_PROJECT_L1)) {
 				dev_err(dev, "%s(): is_pre_dev_version: %x\n",
 					__func__, is_pre_dev_version);
-				for (i = 0; i < ARRAY_SIZE(msm_tdm_dai_links);
-				     i++) {
-					if (!strcmp(msm_tdm_dai_links[i].name,
-						    LPASS_BE_TERT_TDM_RX_0)) {
-						memcpy(msm_tdm_dai_links + i,
-						       &pre_msm_tdm_cs35l41_dai_links,
-						       sizeof(pre_msm_tdm_cs35l41_dai_links));
-					} else if (
-						!strcmp(msm_tdm_dai_links[i]
-								.name,
-							LPASS_BE_TERT_TDM_RX_0_VIRT)) {
-						memcpy(msm_tdm_dai_links + i,
-						       &pre_msm_tdm_cs35l41_dai_links_virt,
-						       sizeof(pre_msm_tdm_cs35l41_dai_links_virt));
-					}
-				}
+				/* Apply the pre-device variant only to this card copy. */
 			}
 
 			memcpy(msm_waipio_dai_links + total_links,
 					msm_tdm_dai_links,
 					sizeof(msm_tdm_dai_links));
+			if (((is_pre_dev_version == 0x10003) || (is_pre_dev_version == 0x10004)) &&
+			    is_pre_dev_platform == HARDWARE_PROJECT_L1)
+				for (i = 0; i < ARRAY_SIZE(msm_tdm_dai_links); i++) {
+					struct snd_soc_dai_link *link = &msm_waipio_dai_links[total_links + i];
+
+					if (!strcmp(link->name, LPASS_BE_TERT_TDM_RX_0))
+						*link = pre_msm_tdm_cs35l41_dai_links[0];
+					else if (!strcmp(link->name, LPASS_BE_TERT_TDM_RX_0_VIRT))
+						*link = pre_msm_tdm_cs35l41_dai_links_virt[0];
+				}
 			total_links += ARRAY_SIZE(msm_tdm_dai_links);
 		}
 
@@ -1675,20 +1846,28 @@ static struct snd_soc_card *populate_snd_card_dailinks(struct device *dev,
 
 		dailink = msm_waipio_dai_links;
 	} else if(!strcmp(match->data, "stub_codec")) {
-		card = &snd_soc_card_stub_msm;
-
-		memcpy(msm_stub_dai_links,
-		       msm_stub_be_dai_links,
-		       sizeof(msm_stub_be_dai_links));
-
-		dailink = msm_stub_dai_links;
+		dailink = devm_kmemdup(dev, msm_stub_be_dai_links,
+					 sizeof(msm_stub_be_dai_links), GFP_KERNEL);
+		if (!dailink)
+			return ERR_PTR(-ENOMEM);
 		total_links = ARRAY_SIZE(msm_stub_be_dai_links);
 	}
 
 	if (card) {
+		card->dev = dev;
 		card->dai_link = dailink;
 		card->num_links = total_links;
+		card->probe = msm_snd_card_probe;
+		card->remove = msm_snd_card_remove;
 		card->late_probe = msm_snd_card_late_probe;
+		if (!strcmp(match->data, "codec")) {
+			rc = msm_liuqin_speaker_components(card);
+			if (rc)
+				return ERR_PTR(rc);
+		}
+		rc = msm_clone_card_components(card);
+		if (rc)
+			return ERR_PTR(rc);
 	}
 
 	printk("<%s><%d>: X.\n", __func__, __LINE__);
@@ -1972,7 +2151,6 @@ static int msm_tx_codec_init(struct snd_soc_pcm_runtime *rtd)
 	lpass_cdc_set_port_map(lpass_cdc_component,
 		ARRAY_SIZE(sm_port_map_tx_plus_wsa), sm_port_map_tx_plus_wsa);
 
-	codec_reg_done = true;
 	return msm_common_dai_link_init(rtd);
 }
 
@@ -1993,7 +2171,7 @@ static int msm_rx_tx_codec_init(struct snd_soc_pcm_runtime *rtd)
 	if (!lpass_cdc_component) {
 		pr_err("%s: could not find component for lpass-cdc\n",
 			__func__);
-		return ret;
+		return -ENODEV;
 	}
 
 	ret = snd_soc_add_component_controls(
@@ -2103,8 +2281,7 @@ static int msm_rx_tx_codec_init(struct snd_soc_pcm_runtime *rtd)
 	lpass_cdc_set_port_map(lpass_cdc_component, ARRAY_SIZE(sm_port_map), sm_port_map);
 
 done:
-	codec_reg_done = true;
-	msm_common_dai_link_init(rtd);
+	ret = msm_common_dai_link_init(rtd);
 
 	return ret;
 }
@@ -2128,19 +2305,20 @@ static int waipio_ssr_enable(struct device *dev, void *data)
 		dev_dbg(dev, "%s: TODO \n", __func__);
 	}
 
+	pdata = snd_soc_card_get_drvdata(card);
+	if (!pdata || pdata->removing)
+		return -ENODEV;
+	pdata->ssr_online = true;
+	/* The DSP clients being up does not make an unbound ALSA card ready. */
+	if (!snd_soc_card_is_instantiated(card))
+		return -EPROBE_DEFER;
 	snd_card_notify_user(SND_CARD_STATUS_ONLINE);
 	dev_dbg(dev, "%s: setting snd_card to ONLINE\n", __func__);
-
-	pdata = snd_soc_card_get_drvdata(card);
-	if (!pdata) {
-		dev_dbg(dev, "%s: pdata is NULL \n", __func__);
-		goto err;
-	}
 	rtd_wcd = snd_soc_get_pcm_runtime(card, &card->dai_link[0]);
 	if (!rtd_wcd) {
 		dev_dbg(dev,
 			"%s: snd_soc_get_pcm_runtime for %s failed!\n",
-			__func__, card->dai_link[0]);
+			__func__, card->dai_link[0].name);
 	}
 
 	if (pdata->wsa_max_devs > 0) {
@@ -2153,7 +2331,7 @@ static int waipio_ssr_enable(struct device *dev, void *data)
 		if (!rtd_wsa) {
 			dev_dbg(dev,
 			"%s: snd_soc_get_pcm_runtime for %s failed!\n",
-			__func__, card->dai_link[ARRAY_SIZE(msm_rx_tx_cdc_dma_be_dai_links)]);
+			__func__, card->dai_link[ARRAY_SIZE(msm_rx_tx_cdc_dma_be_dai_links)].name);
 		}
 	}
 	/* set UPD configuration */
@@ -2194,6 +2372,11 @@ static void waipio_ssr_disable(struct device *dev, void *data)
 		dev_err(dev, "%s: card is NULL\n", __func__);
 		return;
 	}
+	if (snd_soc_card_get_drvdata(card)) {
+		struct msm_asoc_mach_data *pdata = snd_soc_card_get_drvdata(card);
+
+		pdata->ssr_online = false;
+	}
 
 	dev_dbg(dev, "%s: setting snd_card to OFFLINE\n", __func__);
 	snd_card_notify_user(SND_CARD_STATUS_OFFLINE);
@@ -2221,25 +2404,93 @@ static int msm_audio_ssr_compare(struct device *dev, void *data)
 static int msm_audio_ssr_register(struct device *dev)
 {
 	struct device_node *np = dev->of_node;
+	struct snd_soc_card *card = dev_get_drvdata(dev);
+	struct msm_asoc_mach_data *pdata = snd_soc_card_get_drvdata(card);
 	struct snd_event_clients *ssr_clients = NULL;
-	struct device_node *node = NULL;
-	int ret = 0;
-	int i = 0;
+	int ret, count, i;
 
-	for (i = 0; ; i++) {
-		node = of_parse_phandle(np, "qcom,msm_audio_ssr_devs", i);
-		if (!node)
-			break;
+	if (!is_snd_event_fwk_enabled())
+		return -ENODEV;
+	count = of_count_phandle_with_args(np, "qcom,msm_audio_ssr_devs", NULL);
+	if (count <= 0)
+		return count < 0 ? count : -EINVAL;
+	pdata->ssr_nodes = devm_kcalloc(dev, count, sizeof(*pdata->ssr_nodes), GFP_KERNEL);
+	if (!pdata->ssr_nodes)
+		return -ENOMEM;
+	/* Resolve all nodes before allocating the opaque SND client list. */
+	for (i = 0; i < count; i++) {
+		pdata->ssr_nodes[i] = of_parse_phandle(np, "qcom,msm_audio_ssr_devs", i);
+		if (!pdata->ssr_nodes[i])
+			return -ENODEV;
+		pdata->num_ssr_nodes++;
+	}
+	for (i = 0; i < count; i++) {
 		snd_event_mstr_add_client(&ssr_clients,
-					msm_audio_ssr_compare, node);
+					msm_audio_ssr_compare, pdata->ssr_nodes[i]);
+		if (IS_ERR(ssr_clients))
+			return PTR_ERR(ssr_clients);
 	}
 
+	/* SND owns this list on both successful and failed registration. */
 	ret = snd_event_master_register(dev, &waipio_ssr_ops,
 					ssr_clients, NULL);
-	if (!ret)
-		snd_event_notify(dev, SND_EVENT_UP);
-
+	if (ret)
+		return ret;
+	pdata->ssr_registered = true;
+	ret = snd_event_notify(dev, SND_EVENT_UP);
+	if (ret) {
+		snd_event_master_deregister(dev);
+		pdata->ssr_registered = false;
+	}
 	return ret;
+}
+
+static void msm_machine_put_nodes(struct msm_asoc_mach_data *pdata)
+{
+	unsigned int i;
+
+	of_node_put(pdata->fsa_handle);
+	pdata->fsa_handle = NULL;
+	of_node_put(pdata->dmic01_gpio_p);
+	pdata->dmic01_gpio_p = NULL;
+	of_node_put(pdata->dmic23_gpio_p);
+	pdata->dmic23_gpio_p = NULL;
+	of_node_put(pdata->dmic45_gpio_p);
+	pdata->dmic45_gpio_p = NULL;
+	of_node_put(pdata->dmic67_gpio_p);
+	pdata->dmic67_gpio_p = NULL;
+	for (i = 0; i < pdata->num_ssr_nodes; i++)
+		of_node_put(pdata->ssr_nodes[i]);
+	pdata->num_ssr_nodes = 0;
+}
+
+static void msm_machine_cleanup(void *data)
+{
+	struct snd_soc_card *card = data;
+	struct msm_asoc_mach_data *pdata = snd_soc_card_get_drvdata(card);
+	struct msm_common_pdata *common_pdata;
+
+	if (!pdata || pdata->removing)
+		return;
+	pdata->removing = true;
+	if (pdata->ssr_registered) {
+		snd_event_master_deregister(card->dev);
+		pdata->ssr_registered = false;
+	}
+	if (pdata->card_registered) {
+		snd_soc_unregister_card(card);
+		pdata->card_registered = false;
+	}
+	/* Core has disconnected ALSA, drained callbacks and removed codecs. */
+	common_pdata = pdata->common_pdata;
+	pdata->common_pdata = NULL;
+	msm_common_snd_deinit(common_pdata);
+	pdata->mbhc_cfg.calibration = NULL;
+	kfree(pdata->mbhc_calibration);
+	pdata->mbhc_calibration = NULL;
+	msm_machine_put_nodes(pdata);
+	dev_set_drvdata(card->dev, NULL);
+	snd_card_notify_user(SND_CARD_STATUS_OFFLINE);
 }
 
 struct msm_common_pdata *msm_common_get_pdata(struct snd_soc_card *card)
@@ -2285,7 +2536,7 @@ static int msm_asoc_parse_soundcard_name(struct platform_device *pdev,
 		goto parse;
 	}
 	if (len <= 0 || len > sizeof(u32)) {
-		dev_dbg(&pdev->dev, "%s: nvmem cell length out of range: %d\n",
+		dev_dbg(&pdev->dev, "%s: nvmem cell length out of range: %zu\n",
 			__func__, len);
 		kfree(buf);
 		goto parse;
@@ -2311,7 +2562,6 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 	struct snd_soc_card *card = NULL;
 	struct msm_asoc_mach_data *pdata = NULL;
 	int ret = 0;
-	struct clk *lpass_audio_hw_vote = NULL;
 
 #if IS_ENABLED(CONFIG_MIEV)
 	struct misight_mievent *mievent;
@@ -2327,6 +2577,24 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 			sizeof(struct msm_asoc_mach_data), GFP_KERNEL);
 	if (!pdata)
 		return -ENOMEM;
+	pdata->mbhc_cfg = wcd_mbhc_cfg;
+	pdata->mbhc_cfg.swap_gnd_mic = msm_usbc_swap_gnd_mic;
+	/* Every callback can run from snd_soc_register_card. Populate and
+	 * retain its pin/switch dependencies before exposing the card.
+	 */
+	pdata->fsa_handle = of_parse_phandle(pdev->dev.of_node, "fsa4480-i2c-handle", 0);
+	pdata->dmic01_gpio_p = of_parse_phandle(pdev->dev.of_node, "qcom,cdc-dmic01-gpios", 0);
+	pdata->dmic23_gpio_p = of_parse_phandle(pdev->dev.of_node, "qcom,cdc-dmic23-gpios", 0);
+	pdata->dmic45_gpio_p = of_parse_phandle(pdev->dev.of_node, "qcom,cdc-dmic45-gpios", 0);
+	pdata->dmic67_gpio_p = of_parse_phandle(pdev->dev.of_node, "qcom,cdc-dmic67-gpios", 0);
+	if (pdata->dmic01_gpio_p)
+		msm_cdc_pinctrl_set_wakeup_capable(pdata->dmic01_gpio_p, false);
+	if (pdata->dmic23_gpio_p)
+		msm_cdc_pinctrl_set_wakeup_capable(pdata->dmic23_gpio_p, false);
+	if (pdata->dmic45_gpio_p)
+		msm_cdc_pinctrl_set_wakeup_capable(pdata->dmic45_gpio_p, false);
+	if (pdata->dmic67_gpio_p)
+		msm_cdc_pinctrl_set_wakeup_capable(pdata->dmic67_gpio_p, false);
 
 	of_property_read_u32(pdev->dev.of_node,
 						"qcom,wcd-disabled",
@@ -2359,9 +2627,9 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 	}
 
 	card = populate_snd_card_dailinks(&pdev->dev, pdata);
-	if (!card) {
+	if (IS_ERR_OR_NULL(card)) {
 		dev_err(&pdev->dev, "%s: Card uninitialized\n", __func__);
-		ret = -EINVAL;
+		ret = card ? PTR_ERR(card) : -EINVAL;
 		goto err;
 	}
 
@@ -2386,85 +2654,64 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 	ret = msm_populate_dai_link_component_of_node(card);
 	if (ret) {
 		printk("<%s><%d>: X.\n", __func__, __LINE__);
-		ret = -EPROBE_DEFER;
 		goto err;
 	}
+	/* Derive headset presence from the selected, available codecs; never
+	 * turn a stock-disabled WCD node on just to satisfy late_probe.
+	 */
+	if (!pdata->wcd_disabled) {
+		unsigned int i, j;
+		bool has_wcd = false;
+
+		for (i = 0; i < card->num_links; i++)
+			for (j = 0; j < card->dai_link[i].num_codecs; j++) {
+				const char *name = card->dai_link[i].codecs[j].dai_name;
+
+				if (name && (!strcmp(name, "wcd938x_cdc") || !strcmp(name, "wcd937x_cdc")))
+					has_wcd = true;
+			}
+		pdata->wcd_disabled = !has_wcd;
+	}
+	/* DAI link init can access common clock/GPIO data during registration. */
+	ret = msm_common_snd_init(pdev, card);
+	if (ret)
+		goto err;
+	pdata->lpass_audio_hw_vote = pdata->common_pdata->lpass_audio_hw_vote;
+	pdata->core_audio_vote_count = 0;
+	/* This single platform action owns all non-devm state. Add it after
+	 * common's clock devres and before any core bind, so automatic release
+	 * and later ASoC rebinds cannot reverse the destruction order.
+	 */
+	ret = devm_add_action_or_reset(&pdev->dev, msm_machine_cleanup, card);
+	if (ret)
+		goto err;
 
 	/* parse upd configuration */
 	msm_parse_upd_configuration(pdev, pdata);
 
-	ret = devm_snd_soc_register_card(&pdev->dev, card);
-	if (ret == -EPROBE_DEFER) {
-		if (codec_reg_done)
-			ret = -EINVAL;
-		goto err;
-	} else if (ret) {
+	ret = snd_soc_register_card(card);
+	if (ret) {
 		dev_err(&pdev->dev, "%s: snd_soc_register_card failed (%d)\n",
 			__func__, ret);
-		goto err;
+		goto err_cleanup;
 	}
+	pdata->card_registered = true;
 	dev_info(&pdev->dev, "%s: Sound card %s registered\n",
 		 __func__, card->name);
 
-	if (wcd_mbhc_cfg.enable_usbc_analog)
-		wcd_mbhc_cfg.swap_gnd_mic = msm_usbc_swap_gnd_mic;
-
-	pdata->fsa_handle = of_parse_phandle(pdev->dev.of_node,
-					"fsa4480-i2c-handle", 0);
-	if (!pdata->fsa_handle)
-		dev_dbg(&pdev->dev, "property %s not detected in node %s\n",
-			"fsa4480-i2c-handle", pdev->dev.of_node->full_name);
-
-	pdata->dmic01_gpio_p = of_parse_phandle(pdev->dev.of_node,
-					      "qcom,cdc-dmic01-gpios",
-					       0);
-	pdata->dmic23_gpio_p = of_parse_phandle(pdev->dev.of_node,
-					      "qcom,cdc-dmic23-gpios",
-					       0);
-	pdata->dmic45_gpio_p = of_parse_phandle(pdev->dev.of_node,
-					      "qcom,cdc-dmic45-gpios",
-					       0);
-	pdata->dmic67_gpio_p = of_parse_phandle(pdev->dev.of_node,
-					      "qcom,cdc-dmic67-gpios",
-					       0);
-	if (pdata->dmic01_gpio_p)
-		msm_cdc_pinctrl_set_wakeup_capable(pdata->dmic01_gpio_p, false);
-	if (pdata->dmic23_gpio_p)
-		msm_cdc_pinctrl_set_wakeup_capable(pdata->dmic23_gpio_p, false);
-	if (pdata->dmic45_gpio_p)
-		msm_cdc_pinctrl_set_wakeup_capable(pdata->dmic45_gpio_p, false);
-	if (pdata->dmic67_gpio_p)
-		msm_cdc_pinctrl_set_wakeup_capable(pdata->dmic67_gpio_p, false);
-
-	msm_common_snd_init(pdev, card);
-
-	/* Register LPASS audio hw vote */
-	lpass_audio_hw_vote = devm_clk_get(&pdev->dev, "lpass_audio_hw_vote");
-	if (IS_ERR(lpass_audio_hw_vote)) {
-		ret = PTR_ERR(lpass_audio_hw_vote);
-		dev_dbg(&pdev->dev, "%s: clk get %s failed %d\n",
-			__func__, "lpass_audio_hw_vote", ret);
-		lpass_audio_hw_vote = NULL;
-		ret = 0;
-	}
-
-	pdata->lpass_audio_hw_vote = lpass_audio_hw_vote;
-	pdata->core_audio_vote_count = 0;
-
 	ret = msm_audio_ssr_register(&pdev->dev);
-	if (ret)
+	if (ret) {
 		pr_err("%s: Registration with SND event FWK failed ret = %d\n",
 			__func__, ret);
-
-	is_initial_boot = true;
-
-	/* change card status to ONLINE */
-	dev_dbg(&pdev->dev, "%s: setting snd_card to ONLINE\n", __func__);
-	snd_card_set_card_status(SND_CARD_STATUS_ONLINE);
+		goto err_cleanup;
+	}
 
 	return 0;
+err_cleanup:
+	devm_release_action(&pdev->dev, msm_machine_cleanup, card);
 err:
-	devm_kfree(&pdev->dev, pdata);
+	platform_set_drvdata(pdev, NULL);
+	msm_machine_put_nodes(pdata);
 	printk("<%s><%d>: X, failed.\n", __func__, __LINE__);
 #if IS_ENABLED(CONFIG_MIEV)
 	if (ret != -EPROBE_DEFER) {
@@ -2486,19 +2733,10 @@ err:
 static int msm_asoc_machine_remove(struct platform_device *pdev)
 {
 	struct snd_soc_card *card = platform_get_drvdata(pdev);
-	struct msm_asoc_mach_data *pdata = NULL;
-	struct msm_common_pdata *common_pdata = NULL;
 
 	if (card)
-		pdata = snd_soc_card_get_drvdata(card);
-
-	if (pdata)
-		common_pdata = pdata->common_pdata;
-
-	msm_common_snd_deinit(common_pdata);
-	snd_event_master_deregister(&pdev->dev);
-	snd_soc_unregister_card(card);
-
+		devm_release_action(&pdev->dev, msm_machine_cleanup, card);
+	platform_set_drvdata(pdev, NULL);
 	return 0;
 }
 
@@ -2516,14 +2754,21 @@ static struct platform_driver waipio_asoc_machine_driver = {
 
 static int __init msm_asoc_machine_init(void)
 {
-	snd_card_sysfs_init();
-	return platform_driver_register(&waipio_asoc_machine_driver);
+	int ret = snd_card_sysfs_init();
+
+	if (ret)
+		return ret;
+	ret = platform_driver_register(&waipio_asoc_machine_driver);
+	if (ret)
+		snd_card_sysfs_deinit();
+	return ret;
 }
 module_init(msm_asoc_machine_init);
 
 static void __exit msm_asoc_machine_exit(void)
 {
 	platform_driver_unregister(&waipio_asoc_machine_driver);
+	snd_card_sysfs_deinit();
 }
 module_exit(msm_asoc_machine_exit);
 

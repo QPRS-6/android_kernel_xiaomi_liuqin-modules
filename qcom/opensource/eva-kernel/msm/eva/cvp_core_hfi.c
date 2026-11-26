@@ -18,7 +18,7 @@ struct cvp_hfi_device *cvp_hfi_initialize(enum msm_cvp_hfi_type hfi_type,
 	hdev = kzalloc(sizeof(struct cvp_hfi_device), GFP_KERNEL);
 	if (!hdev) {
 		dprintk(CVP_ERR, "%s: failed to allocate hdev\n", __func__);
-		return NULL;
+		return ERR_PTR(-ENOMEM);
 	}
 
 	rc = cvp_iris_hfi_initialize(hdev, device_id, res, callback);
@@ -40,7 +40,7 @@ err_hfi_init:
 void cvp_hfi_deinitialize(enum msm_cvp_hfi_type hfi_type,
 			struct cvp_hfi_device *hdev)
 {
-	if (!hdev) {
+	if (IS_ERR_OR_NULL(hdev)) {
 		dprintk(CVP_ERR, "%s invalid device %pK", __func__, hdev);
 		return;
 	}
@@ -49,4 +49,3 @@ void cvp_hfi_deinitialize(enum msm_cvp_hfi_type hfi_type,
 
 	kfree(hdev);
 }
-

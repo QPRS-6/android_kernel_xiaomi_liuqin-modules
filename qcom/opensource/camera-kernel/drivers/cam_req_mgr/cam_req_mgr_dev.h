@@ -28,6 +28,7 @@ struct cam_req_mgr_device {
 	int count;
 	struct mutex dev_lock;
 	bool state;
+	bool ready;
 	int32_t open_cnt;
 	uint32_t v4l2_sub_ids;
 	struct mutex cam_lock;

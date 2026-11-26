@@ -20,6 +20,7 @@
 #include <linux/completion.h>
 #include <linux/soc/qcom/fsa4480-i2c.h>
 #include <linux/usb/typec.h>
+#include <linux/usb/ucsi_glink.h>
 #include <sound/soc.h>
 #include <sound/jack.h>
 #include <asoc/msm-cdc-pinctrl.h>
@@ -51,6 +52,35 @@
 #define HEADSET_EVENT_MAX (5)
 
 static struct dentry *mbhc_debugfs_dir;
+
+/* Keep ownership flags private: struct wcd_mbhc is used by codec modules
+ * and its shipped layout/CRC must not be changed for lifecycle bookkeeping.
+ */
+struct wcd_mbhc_lifecycle {
+	struct list_head node;
+	struct wcd_mbhc *mbhc;
+	bool started;
+	bool fsa_registered;
+	bool ucsi_registered;
+	bool extcon_registered;
+	void *calibration;
+};
+
+static DEFINE_MUTEX(mbhc_lifecycle_lock);
+static LIST_HEAD(mbhc_lifecycles);
+
+static struct wcd_mbhc_lifecycle *wcd_mbhc_find_lifecycle(struct wcd_mbhc *mbhc)
+{
+	struct wcd_mbhc_lifecycle *lifecycle;
+
+	list_for_each_entry(lifecycle, &mbhc_lifecycles, node)
+		if (lifecycle->mbhc == mbhc)
+			return lifecycle;
+	return NULL;
+}
+
+static void wcd_mbhc_stop_locked(struct wcd_mbhc *mbhc,
+			       struct wcd_mbhc_lifecycle *lifecycle);
 static ssize_t headset_status_read(struct file *filp, char __user *buffer,
 				   size_t count, loff_t *ppos);
 static ssize_t headset_status_write(struct file *filp,
@@ -181,8 +211,9 @@ static ssize_t headset_status_write(struct file *filp,
 	char buf[4];
 	size_t buf_size = min(count, sizeof(buf) - 1);
 	static int headset_status_write_freq = 0;
-	pr_debug("%s: enter: %d, Get(%s)\n", __func__,
-		 headset_status_write_freq, headset_status);
+	pr_debug("%s: enter: %d, Get(%u %u %u %u %u)\n", __func__,
+		 headset_status_write_freq, headset_status[0], headset_status[1],
+		 headset_status[2], headset_status[3], headset_status[4]);
 	headset_status_write_freq += 1;
 	if (copy_from_user(buf, buffer, buf_size))
 		return -EFAULT;
@@ -1600,14 +1631,6 @@ static int wcd_mbhc_initialise(struct wcd_mbhc *mbhc)
 	pr_debug("%s: enter\n", __func__);
 	WCD_MBHC_RSC_LOCK(mbhc);
 
-	mbhc_debugfs_dir = debugfs_create_dir(DEBUGFS_DIR_NAME, NULL);
-	if (!IS_ERR(mbhc_debugfs_dir)) {
-		pr_debug("%s,mbhc_debug enter\n", __func__);
-		debugfs_create_file(DEBUGFS_HEADSET_STATUS_FILE_NAME, 0666,
-				    mbhc_debugfs_dir, NULL,
-				    &mbhc_headset_status_fops);
-	}
-
 	/* enable HS detection */
 	if (mbhc->mbhc_cb->hph_pull_up_control_v2)
 		mbhc->mbhc_cb->hph_pull_up_control_v2(component,
@@ -1976,15 +1999,28 @@ int wcd_mbhc_start(struct wcd_mbhc *mbhc, struct wcd_mbhc_config *mbhc_cfg)
 	struct snd_soc_component *component;
 	struct snd_soc_card *card;
 	const char *usb_c_dt = "qcom,msm-mbhc-usbc-audio-supported";
+	struct wcd_mbhc_lifecycle *lifecycle;
 
 	if (!mbhc || !mbhc_cfg)
 		return -EINVAL;
+	mutex_lock(&mbhc_lifecycle_lock);
+	lifecycle = wcd_mbhc_find_lifecycle(mbhc);
+	if (!lifecycle) {
+		rc = -ENODEV;
+		goto unlock;
+	}
+	if (lifecycle->started) {
+		rc = mbhc->mbhc_cfg == mbhc_cfg ? 0 : -EBUSY;
+		goto unlock;
+	}
+	lifecycle->calibration = mbhc_cfg->calibration;
 
 	component = mbhc->component;
 	card = component->card;
 
 	/* update the mbhc config */
 	mbhc->mbhc_cfg = mbhc_cfg;
+	mbhc->deinit_in_progress = false;
 
 	dev_dbg(mbhc->component->dev, "%s: enter\n", __func__);
 
@@ -1993,6 +2029,8 @@ int wcd_mbhc_start(struct wcd_mbhc *mbhc, struct wcd_mbhc_config *mbhc_cfg)
 	if (of_find_property(card->dev->of_node, usb_c_dt, NULL)) {
 		rc = of_property_read_u32(card->dev->of_node, usb_c_dt,
 				&mbhc_cfg->enable_usbc_analog);
+		if (rc)
+			goto err;
 	}
 	if (mbhc_cfg->enable_usbc_analog == 0 || rc != 0) {
 		dev_dbg(card->dev,
@@ -2036,6 +2074,7 @@ int wcd_mbhc_start(struct wcd_mbhc *mbhc, struct wcd_mbhc_config *mbhc_cfg)
 				__func__);
 			goto err;
 		}
+		lifecycle->ucsi_registered = true;
 	}
 
 	/* Set btn key code */
@@ -2064,18 +2103,43 @@ int wcd_mbhc_start(struct wcd_mbhc *mbhc, struct wcd_mbhc_config *mbhc_cfg)
 		mbhc->fsa_nb.notifier_call = wcd_mbhc_usbc_ana_event_handler;
 		mbhc->fsa_nb.priority = 0;
 		rc = fsa4480_reg_notifier(&mbhc->fsa_nb, mbhc->fsa_np);
+		if (rc)
+			goto err;
+		lifecycle->fsa_registered = true;
 	}
 
-	return rc;
+	mbhc->mbhc_cb->irq_control(component, mbhc->intr_ids->mbhc_sw_intr, true);
+	mbhc->mbhc_cb->irq_control(component, mbhc->intr_ids->mbhc_btn_press_intr, true);
+	mbhc->mbhc_cb->irq_control(component, mbhc->intr_ids->mbhc_btn_release_intr, true);
+	lifecycle->started = true;
+	goto unlock;
 err:
+	wcd_mbhc_stop_locked(mbhc, lifecycle);
 	dev_dbg(mbhc->component->dev, "%s: leave %d\n", __func__, rc);
+unlock:
+	mutex_unlock(&mbhc_lifecycle_lock);
 	return rc;
 }
 EXPORT_SYMBOL(wcd_mbhc_start);
 
-void wcd_mbhc_stop(struct wcd_mbhc *mbhc)
+static void wcd_mbhc_stop_locked(struct wcd_mbhc *mbhc,
+			       struct wcd_mbhc_lifecycle *lifecycle)
 {
+	struct wcd_mbhc_config *config = mbhc->mbhc_cfg;
+
 	pr_debug("%s: enter\n", __func__);
+	if (!config)
+		return;
+	lifecycle->started = false;
+	mbhc->deinit_in_progress = true;
+	if (lifecycle->fsa_registered) {
+		fsa4480_unreg_notifier(&mbhc->fsa_nb, mbhc->fsa_np);
+		lifecycle->fsa_registered = false;
+	}
+	if (lifecycle->ucsi_registered) {
+		unregister_ucsi_glink_notifier(&mbhc->fsa_nb);
+		lifecycle->ucsi_registered = false;
+	}
 
 	if (mbhc->current_plug != MBHC_PLUG_TYPE_NONE) {
 		if (mbhc->mbhc_cb && mbhc->mbhc_cb->skip_imped_detect)
@@ -2090,19 +2154,48 @@ void wcd_mbhc_stop(struct wcd_mbhc *mbhc)
 		mbhc->mbhc_cb->irq_control(mbhc->component,
 				mbhc->intr_ids->hph_right_ocp,
 				false);
+		mbhc->mbhc_cb->irq_control(mbhc->component, mbhc->intr_ids->mbhc_sw_intr, false);
+		mbhc->mbhc_cb->irq_control(mbhc->component, mbhc->intr_ids->mbhc_btn_press_intr, false);
+		mbhc->mbhc_cb->irq_control(mbhc->component, mbhc->intr_ids->mbhc_btn_release_intr, false);
+		mbhc->mbhc_cb->irq_control(mbhc->component, mbhc->intr_ids->mbhc_hs_ins_intr, false);
+		mbhc->mbhc_cb->irq_control(mbhc->component, mbhc->intr_ids->mbhc_hs_rem_intr, false);
+	}
+	/* Cancel even when firmware has not arrived yet. */
+	cancel_delayed_work_sync(&mbhc->mbhc_firmware_dwork);
+	wcd_cancel_btn_work(mbhc);
+	if (mbhc->mbhc_fn && mbhc->mbhc_fn->wcd_cancel_hs_detect_plug) {
+		WCD_MBHC_RSC_LOCK(mbhc);
+		mbhc->mbhc_fn->wcd_cancel_hs_detect_plug(mbhc, &mbhc->correct_plug_swch);
+		WCD_MBHC_RSC_UNLOCK(mbhc);
 	}
 	if (mbhc->mbhc_fw || mbhc->mbhc_cal) {
-		cancel_delayed_work_sync(&mbhc->mbhc_firmware_dwork);
 		if (!mbhc->mbhc_cal)
 			release_firmware(mbhc->mbhc_fw);
 		mbhc->mbhc_fw = NULL;
 		mbhc->mbhc_cal = NULL;
 	}
-
-	if (mbhc->mbhc_cfg->enable_usbc_analog)
-		fsa4480_unreg_notifier(&mbhc->fsa_nb, mbhc->fsa_np);
+	config->calibration = lifecycle->calibration;
+	of_node_put(mbhc->fsa_np);
+	mbhc->fsa_np = NULL;
+#ifdef CONFIG_AUDIO_UART_DEBUG
+	of_node_put(config->uart_audio_switch_gpio_p);
+	config->uart_audio_switch_gpio_p = NULL;
+#endif
 
 	pr_debug("%s: leave\n", __func__);
+}
+
+void wcd_mbhc_stop(struct wcd_mbhc *mbhc)
+{
+	struct wcd_mbhc_lifecycle *lifecycle;
+
+	if (!mbhc)
+		return;
+	mutex_lock(&mbhc_lifecycle_lock);
+	lifecycle = wcd_mbhc_find_lifecycle(mbhc);
+	if (lifecycle)
+		wcd_mbhc_stop_locked(mbhc, lifecycle);
+	mutex_unlock(&mbhc_lifecycle_lock);
 }
 EXPORT_SYMBOL(wcd_mbhc_stop);
 
@@ -2121,12 +2214,26 @@ int wcd_mbhc_init(struct wcd_mbhc *mbhc, struct snd_soc_component *component,
 	int hph_swh = 0;
 	int gnd_swh = 0;
 	u32 hph_moist_config[3];
-	struct snd_soc_card *card = component->card;
+	struct snd_soc_card *card;
 	const char *hph_switch = "qcom,msm-mbhc-hphl-swh";
 	const char *gnd_switch = "qcom,msm-mbhc-gnd-swh";
 	const char *hs_thre = "qcom,msm-mbhc-hs-mic-max-threshold-mv";
 	const char *hph_thre = "qcom,msm-mbhc-hs-mic-min-threshold-mv";
+	struct wcd_mbhc_lifecycle *lifecycle = NULL;
 
+	if (!mbhc || !component || !component->card)
+		return -EINVAL;
+	card = component->card;
+	lifecycle = kzalloc(sizeof(*lifecycle), GFP_KERNEL);
+	if (!lifecycle)
+		return -ENOMEM;
+	mutex_lock(&mbhc_lifecycle_lock);
+	if (wcd_mbhc_find_lifecycle(mbhc)) {
+		mutex_unlock(&mbhc_lifecycle_lock);
+		kfree(lifecycle);
+		return -EALREADY;
+	}
+	lifecycle->mbhc = mbhc;
 	pr_debug("%s: enter\n", __func__);
 
 	ret = of_property_read_u32(card->dev->of_node, hph_switch, &hph_swh);
@@ -2192,12 +2299,14 @@ int wcd_mbhc_init(struct wcd_mbhc *mbhc, struct snd_soc_component *component,
 
 	if (mbhc->intr_ids == NULL) {
 		pr_err("%s: Interrupt mapping not provided\n", __func__);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto err;
 	}
 	if (!mbhc->wcd_mbhc_regs) {
 		dev_err(component->dev, "%s: mbhc registers are not defined\n",
 			__func__);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto err;
 	}
 
 	/* Check if IRQ and other required callbacks are defined or not */
@@ -2207,26 +2316,27 @@ int wcd_mbhc_init(struct wcd_mbhc *mbhc, struct snd_soc_component *component,
 	    !mbhc_cb->set_btn_thr) {
 		dev_err(component->dev, "%s: required mbhc callbacks are not defined\n",
 			__func__);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto err;
 	}
 
 	/* No need to create new sound card jacks if is is already created */
 	if (mbhc->headset_jack.jack == NULL) {
 		ret = snd_soc_card_jack_new(component->card,
 					    "Headset Jack", WCD_MBHC_JACK_MASK,
-					    &mbhc->headset_jack, NULL, 0);
+					    &mbhc->headset_jack);
 		if (ret) {
 			pr_err("%s: Failed to create new jack\n", __func__);
-			return ret;
+			goto err;
 		}
 
 		ret = snd_soc_card_jack_new(component->card,
 					    "Button Jack",
 					    WCD_MBHC_JACK_BUTTON_MASK,
-					    &mbhc->button_jack, NULL, 0);
+					    &mbhc->button_jack);
 		if (ret) {
 			pr_err("Failed to create new jack\n");
-			return ret;
+			goto err;
 		}
 
 		ret = snd_jack_set_key(mbhc->button_jack.jack,
@@ -2235,16 +2345,16 @@ int wcd_mbhc_init(struct wcd_mbhc *mbhc, struct snd_soc_component *component,
 		if (ret) {
 			pr_err("%s: Failed to set code for btn-0\n",
 				__func__);
-			return ret;
+			goto err;
 		}
 
 		ret = snd_soc_card_jack_new(component->card, "USB_3_5 Jack",
 					    WCD_MBHC_JACK_USB_3_5_MASK,
-					    &mbhc->usb_3_5_jack, NULL, 0);
+					    &mbhc->usb_3_5_jack);
 		if (ret) {
 			pr_err("%s: Failed to create new jack USB_3_5 Jack\n",
 			       __func__);
-			return ret;
+			goto err;
 		}
 
 		INIT_DELAYED_WORK(&mbhc->mbhc_firmware_dwork,
@@ -2261,7 +2371,7 @@ int wcd_mbhc_init(struct wcd_mbhc *mbhc, struct snd_soc_component *component,
 		if (ret) {
 			pr_err("%s: Failed to register notifier %d\n",
 				__func__, ret);
-			return ret;
+			goto err;
 		}
 	}
 
@@ -2287,6 +2397,7 @@ int wcd_mbhc_init(struct wcd_mbhc *mbhc, struct snd_soc_component *component,
 	    !mbhc->mbhc_fn->wcd_mbhc_detect_plug_type ||
 	    !mbhc->mbhc_fn->wcd_cancel_hs_detect_plug) {
 		pr_err("%s: mbhc function pointer is NULL\n", __func__);
+		ret = -EINVAL;
 		goto err_mbhc_sw_irq;
 	}
 	ret = mbhc->mbhc_cb->request_irq(component,
@@ -2369,16 +2480,22 @@ int wcd_mbhc_init(struct wcd_mbhc *mbhc, struct snd_soc_component *component,
 			devm_extcon_dev_allocate(component->dev,
 				mbhc_ext_dev_supported_table);
 		if (IS_ERR(mbhc->extdev)) {
-			goto err_ext_dev;
 			ret = PTR_ERR(mbhc->extdev);
+			mbhc->extdev = NULL;
+			goto err_ext_dev;
 		}
 		ret = devm_extcon_dev_register(component->dev, mbhc->extdev);
 		if (ret) {
 			pr_err("%s:audio registration failed\n", __func__);
+			devm_extcon_dev_free(component->dev, mbhc->extdev);
+			mbhc->extdev = NULL;
 			goto err_ext_dev;
 		}
+		lifecycle->extcon_registered = true;
 	}
 	mbhc->deinit_in_progress = false;
+	list_add_tail(&lifecycle->node, &mbhc_lifecycles);
+	mutex_unlock(&mbhc_lifecycle_lock);
 	pr_debug("%s: leave ret %d\n", __func__, ret);
 	return ret;
 
@@ -2406,6 +2523,10 @@ err_mbhc_sw_irq:
 		mbhc->mbhc_cb->register_notifier(mbhc, &mbhc->nblock, false);
 	mutex_destroy(&mbhc->codec_resource_lock);
 err:
+	if (lifecycle) {
+		mutex_unlock(&mbhc_lifecycle_lock);
+		kfree(lifecycle);
+	}
 	pr_debug("%s: leave ret %d\n", __func__, ret);
 	return ret;
 }
@@ -2413,7 +2534,19 @@ EXPORT_SYMBOL(wcd_mbhc_init);
 
 void wcd_mbhc_deinit(struct wcd_mbhc *mbhc)
 {
-	struct snd_soc_component *component = mbhc->component;
+	struct snd_soc_component *component;
+	struct wcd_mbhc_lifecycle *lifecycle;
+
+	if (!mbhc)
+		return;
+	mutex_lock(&mbhc_lifecycle_lock);
+	lifecycle = wcd_mbhc_find_lifecycle(mbhc);
+	if (!lifecycle) {
+		mutex_unlock(&mbhc_lifecycle_lock);
+		return;
+	}
+	wcd_mbhc_stop_locked(mbhc, lifecycle);
+	component = mbhc->component;
 
 	mbhc->mbhc_cb->free_irq(component, mbhc->intr_ids->mbhc_sw_intr, mbhc);
 	mbhc->mbhc_cb->free_irq(component, mbhc->intr_ids->mbhc_btn_press_intr,
@@ -2435,7 +2568,16 @@ void wcd_mbhc_deinit(struct wcd_mbhc *mbhc)
 					&mbhc->correct_plug_swch);
 		WCD_MBHC_RSC_UNLOCK(mbhc);
 	}
+	wcd_cancel_btn_work(mbhc);
+	if (lifecycle->extcon_registered) {
+		devm_extcon_dev_unregister(component->dev, mbhc->extdev);
+		devm_extcon_dev_free(component->dev, mbhc->extdev);
+		mbhc->extdev = NULL;
+	}
 	mutex_destroy(&mbhc->codec_resource_lock);
+	list_del(&lifecycle->node);
+	kfree(lifecycle);
+	mutex_unlock(&mbhc_lifecycle_lock);
 }
 EXPORT_SYMBOL(wcd_mbhc_deinit);
 
@@ -2443,11 +2585,18 @@ static int __init mbhc_init(void)
 {
 	mutex_init(&hphl_pa_lock);
 	mutex_init(&hphr_pa_lock);
+	/* These files expose module-wide counters, not a card pointer. */
+	mbhc_debugfs_dir = debugfs_create_dir(DEBUGFS_DIR_NAME, NULL);
+	if (!IS_ERR_OR_NULL(mbhc_debugfs_dir))
+		debugfs_create_file(DEBUGFS_HEADSET_STATUS_FILE_NAME, 0666,
+				    mbhc_debugfs_dir, NULL, &mbhc_headset_status_fops);
 	return 0;
 }
 
 static void __exit mbhc_exit(void)
 {
+	debugfs_remove_recursive(mbhc_debugfs_dir);
+	mbhc_debugfs_dir = NULL;
 	mutex_destroy(&hphl_pa_lock);
 	mutex_destroy(&hphr_pa_lock);
 }

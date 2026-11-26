@@ -184,7 +184,7 @@ static int msm_vidc_packetize_control(struct msm_vidc_inst *inst,
 
 	if (payload_size <= sizeof(u64))
 		i_vpr_h(inst,
-			"set cap: name: %24s, cap value: %#10x, hfi: %#10x\n",
+			"set cap: name: %24s, cap value: %#10x, hfi: %#10llx\n",
 			cap_name(cap_id), inst->capabilities->cap[cap_id].value, payload);
 	else
 		i_vpr_h(inst,

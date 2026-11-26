@@ -123,7 +123,7 @@ int hfi_get_hw_caps(void *query_caps);
  * @data: command data
  * @size: size of command data
  */
-void hfi_send_system_cmd(uint32_t type, uint64_t data, uint32_t size);
+int hfi_send_system_cmd(uint32_t type, uint64_t data, uint32_t size);
 
 /**
  * cam_hfi_deinit() - cleanup HFI
