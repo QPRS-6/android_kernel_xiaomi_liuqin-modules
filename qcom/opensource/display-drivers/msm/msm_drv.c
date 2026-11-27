@@ -59,6 +59,9 @@
 #include "sde_wb.h"
 #include "sde_dbg.h"
 #include "dsi/dsi_backlight_liuqin.h"
+#include "sde/sde_connector.h"
+#include <linux/backlight.h>
+#include <linux/delay.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_gem.h>
 
@@ -1095,6 +1098,22 @@ static void msm_lastclose(struct drm_device *dev)
 		return;
 
 	kms = priv->kms;
+
+	/* LIUQIN: cut the external panel backlight before any lastclose waits.
+	 * The shutdown animation's final frame otherwise stays lit while we wait
+	 * for pending CRTCs, which shows up as a brief glitch at power off.
+	 */
+	for (i = 0; i < priv->num_connectors; i++) {
+		struct drm_connector *conn = priv->connectors[i];
+		struct sde_connector *c_conn;
+
+		if (!conn)
+			continue;
+		c_conn = to_sde_connector(conn);
+		if (c_conn && c_conn->bl_device)
+			backlight_device_set_brightness(c_conn->bl_device, 0);
+	}
+	msleep(20);
 
 	/* check for splash status before triggering cleanup
 	 * if we end up here with splash status ON i.e before first
