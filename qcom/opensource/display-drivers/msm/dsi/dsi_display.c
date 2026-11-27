@@ -9110,6 +9110,14 @@ int dsi_display_disable(struct dsi_display *display)
 		DSI_ERR("[%s] display wake up failed, rc=%d\n",
 		       display->name, rc);
 
+	/* LIUQIN: drop the external backlight before stopping the DSI video
+	 * stream. Otherwise the panel keeps the frozen frame (or noise) for
+	 * the few ms until the panel-off command reaches the DDIC, which is
+	 * visible when the shutdown animation ends.
+	 */
+	if (display->panel->bl_config.type == DSI_BACKLIGHT_EXTERNAL)
+		(void)dsi_panel_set_backlight(display->panel, 0);
+
 	if (display->config.panel_mode == DSI_OP_VIDEO_MODE) {
 		rc = dsi_display_vid_engine_disable(display);
 		if (rc)
