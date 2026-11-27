@@ -636,12 +636,14 @@ fail:
 	return ret;
 }
 
-static int gpr_remove_device(struct device *dev, void *null)
+static int gpr_remove_device(struct device *dev, void *data)
 {
 	struct gpr_device *adev = to_gpr_device(dev);
-	struct gpr *gpr = dev_get_drvdata(dev->parent);
+	struct gpr *gpr = data ? data : dev_get_drvdata(dev->parent);
 
 	/* Unbound/deferred children do not receive the bus remove callback. */
+	if (!gpr)
+		return 0;
 	spin_lock(&gpr->svcs_lock);
 	adev->callback_ready = false;
 	if (idr_find(&gpr->svcs_idr, adev->svc_id) == adev)
@@ -655,25 +657,34 @@ static int gpr_remove_device(struct device *dev, void *null)
 static void gpr_remove(struct rpmsg_device *rpdev)
 {
 	struct device *dev = &rpdev->dev;
+	struct gpr *gpr = dev_get_drvdata(dev);
 
+	/* Never dereference the global gpr_priv here: on an ADSP flap it can
+	 * already point at a different (or freed) instance than this device.
+	 */
+	dev_set_drvdata(dev, NULL);
 	atomic_set(&q6.q6_state, GPR_SUBSYS_DOWN);
+	if (!gpr) {
+		pr_err("%s: no gpr instance for this rpmsg device\n", __func__);
+		return;
+	}
+	if (gpr_priv == gpr)
+		gpr_priv = NULL;
 	dev_info(dev, "%s: deregistering via subsys_notif_register for domain_id(%d)",
-		__func__, gpr_priv->dest_domain_id );
-	if (GPR_DOMAIN_ADSP == gpr_priv->dest_domain_id)
+		__func__, gpr->dest_domain_id);
+	if (GPR_DOMAIN_ADSP == gpr->dest_domain_id)
 	{
 		gpr_subsys_notif_deregister("gpr_adsp");
 	}
-	else if(GPR_DOMAIN_MODEM == gpr_priv->dest_domain_id)
+	else if(GPR_DOMAIN_MODEM == gpr->dest_domain_id)
 	{
 		gpr_subsys_notif_deregister("gpr_modem");
 	}
-	device_for_each_child(&rpdev->dev, NULL, gpr_remove_device);
-	snd_event_client_deregister(&rpdev->dev);
-	dev_set_drvdata(dev, NULL);
+	device_for_each_child(dev, gpr, gpr_remove_device);
+	snd_event_client_deregister(dev);
 	synchronize_srcu(&gpr_callback_srcu);
-	wakeup_source_unregister(gpr_priv->wsource);
-	idr_destroy(&gpr_priv->svcs_idr);
-	gpr_priv = NULL;
+	wakeup_source_unregister(gpr->wsource);
+	idr_destroy(&gpr->svcs_idr);
 }
 
 /*
