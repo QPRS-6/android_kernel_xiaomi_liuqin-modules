@@ -2423,6 +2423,11 @@ int cam_soc_util_get_dt_properties(struct cam_hw_soc_info *soc_info)
 		return -EINVAL;
 
 	of_node = soc_info->dev->of_node;
+	if (!of_node) {
+		CAM_ERR(CAM_UTIL, "device %s has no of_node",
+			soc_info->dev_name);
+		return -EINVAL;
+	}
 
 	rc = of_property_read_u32(of_node, "cell-index", &soc_info->index);
 	if (rc) {

@@ -4416,13 +4416,9 @@ static int cam_populate_smmu_context_banks(struct device *dev,
 		goto cb_init_fail;
 	}
 
-	if (!dev->dma_parms)
-		dev->dma_parms = devm_kzalloc(dev,
-			sizeof(*dev->dma_parms), GFP_KERNEL);
-
 	if (!dev->dma_parms) {
 		CAM_WARN(CAM_SMMU,
-			"Failed to allocate dma_params");
+			"Missing DMA parameters for context bank");
 		rc = -ENOMEM;
 		cam_smmu_deinit_cb(cb);
 		goto cb_init_fail;
@@ -4703,11 +4699,6 @@ static void cam_smmu_component_unbind(struct device *dev,
 {
 	struct platform_device *pdev = to_platform_device(dev);
 
-	if (dev && dev->dma_parms) {
-		devm_kfree(dev, dev->dma_parms);
-		dev->dma_parms = NULL;
-	}
-
 	cam_smmu_release_cb(pdev);
 	debugfs_remove_recursive(iommu_cb_set.dentry);
 	iommu_cb_set.dentry = NULL;
@@ -4718,12 +4709,18 @@ const static struct component_ops cam_smmu_component_ops = {
 	.unbind = cam_smmu_component_unbind,
 };
 
+static void cam_smmu_clear_dma_parms(void *data)
+{
+	struct device *dev = data;
+
+	dev->dma_parms = NULL;
+}
+
 static int cam_smmu_probe(struct platform_device *pdev)
 {
 	int rc = 0;
 	struct device *dev = &pdev->dev;
 
-	dev->dma_parms = NULL;
 	CAM_DBG(CAM_SMMU, "Adding SMMU component: %s", pdev->name);
 	if (of_device_is_compatible(dev->of_node, "qcom,msm-cam-smmu")) {
 		rc = component_add(&pdev->dev, &cam_smmu_component_ops);
@@ -4732,6 +4729,17 @@ static int cam_smmu_probe(struct platform_device *pdev)
 				"cam_smmu");
 	} else if (of_device_is_compatible(dev->of_node,
 		"qcom,msm-cam-smmu-cb")) {
+		/* A master bind can unwind its devres group and retry later. */
+		if (!dev->dma_parms) {
+			dev->dma_parms = devm_kzalloc(dev,
+				sizeof(*dev->dma_parms), GFP_KERNEL);
+			if (!dev->dma_parms)
+				return -ENOMEM;
+			rc = devm_add_action_or_reset(dev,
+				cam_smmu_clear_dma_parms, dev);
+			if (rc)
+				return rc;
+		}
 		rc = component_add(&pdev->dev, &cam_smmu_cb_component_ops);
 	} else if (of_device_is_compatible(dev->of_node, "qcom,qsmmu-cam-cb")) {
 		rc = component_add(&pdev->dev,
