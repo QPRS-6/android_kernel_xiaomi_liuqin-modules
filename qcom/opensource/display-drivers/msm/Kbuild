@@ -48,7 +48,8 @@ ifeq ($(CONFIG_ARCH_ANORAK), y)
 	LINUX_INC +=	-include $(DISPLAY_ROOT)/config/gki_anorakdispconf.h
 endif
 
-LINUX_INC +=	-Iinclude/linux \
+LINUX_INC +=	-I$(KERNEL_SRC)/include/linux \
+		-Iinclude/linux \
 		-Iinclude/linux/drm
 
 LINUX_INC +=	-I$(DISPLAY_ROOT) \
