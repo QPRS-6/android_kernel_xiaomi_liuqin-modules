@@ -625,6 +625,7 @@ static struct snd_soc_dai_link msm_wcn_be_dai_links[] = {
 		/* dai link has playback support */
 		.ignore_pmdown_time = 1,
 		.ignore_suspend = 1,
+		.ignore = 1, /* no btfmslim component on 6.6 */
 		SND_SOC_DAILINK_REG(slimbus_7_rx),
 	},
 	{
@@ -635,6 +636,7 @@ static struct snd_soc_dai_link msm_wcn_be_dai_links[] = {
 			SND_SOC_DPCM_TRIGGER_POST},
 		.ops = &msm_common_be_ops,
 		.ignore_suspend = 1,
+		.ignore = 1, /* no btfmslim component on 6.6 */
 		SND_SOC_DAILINK_REG(slimbus_7_tx),
 	},
 };
@@ -651,6 +653,7 @@ static struct snd_soc_dai_link msm_wcn_btfm_be_dai_links[] = {
 		/* dai link has playback support */
 		.ignore_pmdown_time = 1,
 		.ignore_suspend = 1,
+		.ignore = 1, /* no btfmslim component on 6.6 */
 		SND_SOC_DAILINK_REG(slimbus_7_rx),
 	},
 	{
@@ -661,6 +664,7 @@ static struct snd_soc_dai_link msm_wcn_btfm_be_dai_links[] = {
 			SND_SOC_DPCM_TRIGGER_POST},
 		.ops = &msm_common_be_ops,
 		.ignore_suspend = 1,
+		.ignore = 1, /* no btfmslim component on 6.6 */
 		SND_SOC_DAILINK_REG(slimbus_7_tx),
 	},
 	{
@@ -671,6 +675,7 @@ static struct snd_soc_dai_link msm_wcn_btfm_be_dai_links[] = {
 			SND_SOC_DPCM_TRIGGER_POST},
 		.ops = &msm_common_be_ops,
 		.ignore_suspend = 1,
+		.ignore = 1, /* no btfmslim component on 6.6 */
 		SND_SOC_DAILINK_REG(slimbus_8_tx),
 	},
 };
