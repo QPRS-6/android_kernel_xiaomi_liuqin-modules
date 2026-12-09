@@ -12,6 +12,7 @@
 #include <linux/bitops.h>
 #include <linux/errno.h>
 #include <linux/backlight.h>
+#include <linux/notifier.h>
 #include <drm/drm_panel.h>
 #include <drm/msm_drm.h>
 #include <drm/msm_drm_pp.h>
@@ -246,6 +247,11 @@ struct dsi_panel {
 	enum dsi_op_mode panel_mode;
 	bool panel_mode_switch_enabled;
 	bool poms_align_vsync;
+	/* M81 TDDI: keep iovdd/vsp/vsn alive while a wake gesture is armed. */
+	struct dsi_regulator_info touch_power_info;
+	bool touch_gesture_enabled;
+	bool touch_shutdown;
+	struct notifier_block touch_reboot;
 
 	struct dsi_dfps_capabilities dfps_caps;
 	struct dsi_dyn_clk_caps dyn_clk_caps;

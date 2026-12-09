@@ -9,6 +9,7 @@
 #include <linux/gpio.h>
 #include <linux/of_gpio.h>
 #include <linux/pwm.h>
+#include <linux/reboot.h>
 #include <video/mipi_display.h>
 #include <misc/isl97900_led.h>
 
@@ -75,45 +76,57 @@ static int dsi_vdc_create_pps_buf_cmd(struct msm_display_vdc_info *vdc,
 			size);
 }
 
+static void dsi_panel_put_vregs(struct dsi_regulator_info *info, int count)
+{
+	while (count--) {
+		if (info->vregs[count].vreg)
+			devm_regulator_put(info->vregs[count].vreg);
+		info->vregs[count].vreg = NULL;
+	}
+}
+
+static int dsi_panel_get_vregs(struct dsi_panel *panel,
+			       struct dsi_regulator_info *info)
+{
+	int i;
+
+	for (i = 0; i < info->count; i++) {
+		struct dsi_vreg *vreg = &info->vregs[i];
+
+		vreg->vreg = devm_regulator_get(panel->parent, vreg->vreg_name);
+		if (IS_ERR(vreg->vreg)) {
+			DSI_ERR("failed to get %s regulator\n", vreg->vreg_name);
+			dsi_panel_put_vregs(info, i);
+			return PTR_ERR(vreg->vreg);
+		}
+	}
+
+	return 0;
+}
+
 static int dsi_panel_vreg_get(struct dsi_panel *panel)
 {
-	int rc = 0;
-	int i;
-	struct regulator *vreg = NULL;
+	int rc;
 
-	for (i = 0; i < panel->power_info.count; i++) {
-		vreg = devm_regulator_get(panel->parent,
-					  panel->power_info.vregs[i].vreg_name);
-		rc = PTR_ERR_OR_ZERO(vreg);
-		if (rc) {
-			DSI_ERR("failed to get %s regulator\n",
-			       panel->power_info.vregs[i].vreg_name);
-			goto error_put;
-		}
-		panel->power_info.vregs[i].vreg = vreg;
+	rc = dsi_panel_get_vregs(panel, &panel->power_info);
+	if (rc)
+		return rc;
+
+	rc = dsi_panel_get_vregs(panel, &panel->touch_power_info);
+	if (rc) {
+		dsi_panel_put_vregs(&panel->power_info, panel->power_info.count);
+		return rc;
 	}
 
-	return rc;
-error_put:
-	for (i = i - 1; i >= 0; i--) {
-		devm_regulator_put(panel->power_info.vregs[i].vreg);
-		panel->power_info.vregs[i].vreg = NULL;
-	}
-	return rc;
+	return 0;
 }
 
 static int dsi_panel_vreg_put(struct dsi_panel *panel)
 {
-	int rc = 0;
-	int i;
-
-	for (i = panel->power_info.count - 1; i >= 0; i--) {
-		if (panel->power_info.vregs[i].vreg)
-			devm_regulator_put(panel->power_info.vregs[i].vreg);
-		panel->power_info.vregs[i].vreg = NULL;
-	}
-
-	return rc;
+	dsi_panel_put_vregs(&panel->power_info, panel->power_info.count);
+	dsi_panel_put_vregs(&panel->touch_power_info,
+			    panel->touch_power_info.count);
+	return 0;
 }
 
 static int dsi_panel_gpio_request(struct dsi_panel *panel)
@@ -368,6 +381,12 @@ static int dsi_panel_power_on(struct dsi_panel *panel)
 		goto exit;
 	}
 
+	if (panel->touch_power_info.refcount) {
+		rc = dsi_pwr_enable_regulator(&panel->touch_power_info, false);
+		if (rc)
+			goto error_disable_vregs;
+	}
+
 	rc = dsi_panel_set_pinctrl_state(panel, true);
 	if (rc) {
 		DSI_ERR("[%s] failed to set pinctrl, rc=%d\n", panel->name, rc);
@@ -404,6 +423,23 @@ exit:
 static int dsi_panel_power_off(struct dsi_panel *panel)
 {
 	int rc = 0;
+	bool keep_touch = panel->touch_power_info.count &&
+		READ_ONCE(panel->touch_gesture_enabled) &&
+		!panel->touch_shutdown &&
+		!atomic_read(&panel->esd_recovery_pending);
+	int touch_rc = 0;
+
+	/* Hand off voltage, load and enable votes before dropping panel power. */
+	if (keep_touch && !panel->touch_power_info.refcount) {
+		touch_rc = dsi_pwr_enable_regulator(&panel->touch_power_info,
+						    true);
+		if (touch_rc)
+			keep_touch = false;
+	} else if (!keep_touch && panel->touch_power_info.refcount) {
+		rc = dsi_pwr_enable_regulator(&panel->touch_power_info, false);
+		if (rc)
+			return rc;
+	}
 
 	if (gpio_is_valid(panel->reset_config.disp_en_gpio))
 		gpio_set_value(panel->reset_config.disp_en_gpio, 0);
@@ -412,7 +448,8 @@ static int dsi_panel_power_off(struct dsi_panel *panel)
 		mdelay(panel->mi.power_off_delay_ms[0]);
 
 	if (gpio_is_valid(panel->reset_config.reset_gpio) &&
-					!panel->reset_gpio_always_on)
+					!panel->reset_gpio_always_on &&
+					!keep_touch)
 		gpio_set_value(panel->reset_config.reset_gpio, 0);
 
 	if (gpio_is_valid(panel->reset_config.lcd_mode_sel_gpio))
@@ -428,7 +465,7 @@ static int dsi_panel_power_off(struct dsi_panel *panel)
 	if (panel->mi.power_off_delay_ms[1])
 		mdelay(panel->mi.power_off_delay_ms[1]);
 
-	rc = dsi_panel_set_pinctrl_state(panel, false);
+	rc = keep_touch ? 0 : dsi_panel_set_pinctrl_state(panel, false);
 	if (rc) {
 		DSI_ERR("[%s] failed set pinctrl state, rc=%d\n", panel->name,
 		       rc);
@@ -436,10 +473,29 @@ static int dsi_panel_power_off(struct dsi_panel *panel)
 
 	rc = dsi_pwr_enable_regulator(&panel->power_info, false);
 	if (rc)
-		DSI_ERR("[%s] failed to enable vregs, rc=%d\n",
+		DSI_ERR("[%s] failed to disable vregs, rc=%d\n",
 				panel->name, rc);
 
-	return rc;
+	return rc ? rc : touch_rc;
+}
+
+static int dsi_panel_touch_reboot(struct notifier_block *nb,
+				  unsigned long action, void *data)
+{
+	struct dsi_panel *panel = container_of(nb, struct dsi_panel, touch_reboot);
+
+	mutex_lock(&panel->panel_lock);
+	panel->touch_shutdown = true;
+	/* DRM may already have blanked the panel before device shutdown. */
+	if (panel->touch_power_info.refcount) {
+		if (gpio_is_valid(panel->reset_config.reset_gpio) &&
+				!panel->reset_gpio_always_on)
+			gpio_set_value(panel->reset_config.reset_gpio, 0);
+		dsi_panel_set_pinctrl_state(panel, false);
+		dsi_pwr_enable_regulator(&panel->touch_power_info, false);
+	}
+	mutex_unlock(&panel->panel_lock);
+	return NOTIFY_DONE;
 }
 static int dsi_panel_tx_cmds(struct dsi_panel *panel,
 		struct dsi_panel_cmd_set *set, enum dsi_cmd_set_type type)
@@ -2493,7 +2549,11 @@ static int dsi_panel_parse_jitter_config(
 
 static int dsi_panel_parse_power_cfg(struct dsi_panel *panel)
 {
-	int rc = 0;
+	static const char * const touch_supplies[] = {
+		"iovdd", "vsp", "vsn",
+	};
+	struct dsi_vreg *touch;
+	int rc = 0, i, j, count = 0;
 	char *supply_name;
 
 	if (panel->host_config.ext_bridge_mode)
@@ -2508,11 +2568,36 @@ static int dsi_panel_parse_power_cfg(struct dsi_panel *panel)
 			&panel->power_info, supply_name);
 	if (rc) {
 		DSI_ERR("[%s] failed to parse vregs\n", panel->name);
-		goto error;
+		return rc;
 	}
 
-error:
-	return rc;
+	/* Stock liuqin DT has no mi,touch-gesture-supply.  The M81 TDDI keeps
+	 * iovdd/vsp/vsn alive while a wake gesture is armed, so hand those
+	 * rails off from the panel to the touch engine.
+	 */
+	touch = kcalloc(ARRAY_SIZE(touch_supplies), sizeof(*touch), GFP_KERNEL);
+	if (!touch)
+		return -ENOMEM;
+
+	for (i = 0; i < ARRAY_SIZE(touch_supplies); i++) {
+		for (j = 0; j < panel->power_info.count; j++) {
+			if (!strcmp(touch_supplies[i],
+				    panel->power_info.vregs[j].vreg_name))
+				break;
+		}
+		if (j == panel->power_info.count)
+			continue;
+		touch[count++] = panel->power_info.vregs[j];
+	}
+
+	if (!count) {
+		kfree(touch);
+		return 0;
+	}
+
+	panel->touch_power_info.vregs = touch;
+	panel->touch_power_info.count = count;
+	return 0;
 }
 
 int dsi_panel_get_io_resources(struct dsi_panel *panel,
@@ -3841,6 +3926,15 @@ static void dsi_panel_setup_vm_ops(struct dsi_panel *panel, bool trusted_vm_env)
 	}
 }
 
+static struct dsi_panel *g_panel;
+
+void dsi_panel_doubleclick_enable(bool on)
+{
+	if (g_panel)
+		WRITE_ONCE(g_panel->touch_gesture_enabled, on);
+}
+EXPORT_SYMBOL_GPL(dsi_panel_doubleclick_enable);
+
 struct dsi_panel *dsi_panel_get(struct device *parent,
 				struct device_node *of_node,
 				struct device_node *parser_node,
@@ -3856,6 +3950,7 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 	panel = kzalloc(sizeof(*panel), GFP_KERNEL);
 	if (!panel)
 		return ERR_PTR(-ENOMEM);
+	g_panel = panel;
 	mutex_init(&panel->panel_lock);
 
 	dsi_panel_setup_vm_ops(panel, trusted_vm_env);
@@ -3981,11 +4076,20 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 			NULL, DRM_MODE_CONNECTOR_DSI);
 	panel->mipi_device.dev.of_node = of_node;
 
+	if (panel->touch_power_info.count) {
+		panel->touch_reboot.notifier_call = dsi_panel_touch_reboot;
+		rc = register_reboot_notifier(&panel->touch_reboot);
+		if (rc)
+			DSI_ERR("[%s] failed to register touch reboot notifier, rc=%d\n",
+				panel->name, rc);
+	}
+
 	drm_panel_add(&panel->drm_panel);
 
 	return panel;
 error:
 	dsi_panel_mi_deinit(panel);
+	kfree(panel->touch_power_info.vregs);
 	mutex_destroy(&panel->panel_lock);
 	kfree(panel);
 	return ERR_PTR(rc);
@@ -3993,10 +4097,13 @@ error:
 
 void dsi_panel_put(struct dsi_panel *panel)
 {
+	if (panel->touch_reboot.notifier_call)
+		unregister_reboot_notifier(&panel->touch_reboot);
 	dsi_panel_mi_deinit(panel);
 	drm_panel_remove(&panel->drm_panel);
 	/* Regulator handles are acquired by dsi_panel_get, not bind/driver init. */
 	(void)dsi_panel_vreg_put(panel);
+	kfree(panel->touch_power_info.vregs);
 
 	/* free resources allocated for ESD check */
 	dsi_panel_esd_config_deinit(&panel->esd_config);
