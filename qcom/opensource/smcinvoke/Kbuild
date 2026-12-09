@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m += smcinvoke_dlkm.o
+smcinvoke_dlkm-y := smcinvoke/compat/smcinvoke.o smcinvoke/compat/smcinvoke_kernel.o
+ccflags-y += -I$(src)/linux -I$(src)/include/linux -I$(src)/include/uapi
+ccflags-y += -I$(src)/smcinvoke/compat -DCONFIG_QCOM_SMCINVOKE=1
